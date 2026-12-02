@@ -1173,15 +1173,33 @@ svg {
   display: flex;
   align-items: center;
   gap: 6px;
+  width: 100%;
   margin-top: 7px;
+  padding: 0;
   color: #8c7954;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
   font: 8px/1.4 Consolas, monospace;
+  text-align: left;
 }
 
 .network-peak-meta svg {
   width: 12px;
   height: 12px;
   color: var(--amber);
+}
+
+.network-peak-meta strong {
+  margin-left: auto;
+  color: #c9a75f;
+  font-size: 8px;
+  font-weight: 500;
+}
+
+.network-peak-meta:hover span,
+.network-peak-meta:hover strong {
+  color: #f1d089;
 }
 
 .network-history-chart-wrap {
@@ -1256,6 +1274,23 @@ svg {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 13px;
+}
+
+.network-selection-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 7px;
+  color: #e5c273 !important;
+  border: 1px solid #5d4b27;
+  border-radius: 4px;
+  background: #211c12;
+  white-space: nowrap;
+}
+
+.network-selection-badge svg {
+  width: 11px;
+  height: 11px;
 }
 
 .network-selection-values span {

@@ -158,6 +158,9 @@ class DatabaseTests(unittest.TestCase):
             self.assertIsNotNone(peak)
             self.assertEqual(peak["total"], 300.0)
             self.assertEqual(peak["node_count"], 1)
+            self.assertEqual(len(peak["nodes"]), 1)
+            self.assertEqual(peak["nodes"][0]["name"], "spark1")
+            self.assertEqual(peak["nodes"][0]["total"], 300.0)
 
     def test_model_throughput_history(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1047,7 +1050,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.2.1")
+        self.assertEqual(info["version"], "0.2.2")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)

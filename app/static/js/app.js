@@ -70,6 +70,7 @@
     networkHistoryPeak: null,
     networkHistoryLoading: false,
     networkHistorySelectedTs: null,
+    networkHistoryPeakSelected: false,
     networkHistoryRequestId: 0,
     confirmAction: null,
     pollBusy: false,
@@ -1512,6 +1513,18 @@
     );
   }
 
+  function networkPeakPoint() {
+    const raw = state.networkHistoryPeak;
+    if (!raw || !Number.isFinite(Number(raw.total))) return null;
+    return {
+      ts: Number(raw.ts),
+      rx: Number(raw.rx_rate) || 0,
+      tx: Number(raw.tx_rate) || 0,
+      total: Number(raw.total) || 0,
+      byNode: Array.isArray(raw.nodes) ? raw.nodes : [],
+    };
+  }
+
   function networkHistoryNodeRows(point) {
     if (!point?.byNode?.length) {
       return '<div class="network-node-empty">当前采样点没有节点明细</div>';
@@ -1531,7 +1544,10 @@
   }
 
   function networkHistorySelectionHtml(points) {
-    const point = networkPointForSelection(points);
+    const peakPoint = networkPeakPoint();
+    const point = state.networkHistoryPeakSelected && peakPoint
+      ? peakPoint
+      : networkPointForSelection(points);
     if (!point) {
       return `
         <div class="network-selection-empty">
@@ -1543,9 +1559,10 @@
     return `
       <div class="network-selection-head">
         <div>
-          <span>选中时刻</span>
+          <span>${state.networkHistoryPeakSelected ? "最高峰值时刻" : "选中时刻"}</span>
           <strong>${escapeHtml(formatDateTime(point.ts))}</strong>
         </div>
+        ${state.networkHistoryPeakSelected ? `<span class="network-selection-badge">${icon("zap")} 原始采样峰值</span>` : ""}
         <div class="network-selection-values">
           <span>总吞吐 <strong>${formatThroughput(point.total)}</strong></span>
           <span>RX <strong>${formatThroughput(point.rx)}</strong></span>
@@ -1606,7 +1623,7 @@
             <div><span>均值</span><strong>${Number.isFinite(average) ? formatThroughput(average) : "—"}</strong></div>
             <div><span>采样点</span><strong>${loading ? "读取中" : formatNumber(points.length, 0)}</strong></div>
           </div>
-          ${rawPeak ? `<div class="network-peak-meta">${icon("zap")}<span>原始采样最高值 · ${escapeHtml(formatDateTime(rawPeak.ts))}</span></div>` : ""}
+          ${rawPeak ? `<button class="network-peak-meta" data-action="network-select-peak" title="查看最高峰值对应的节点数据">${icon("zap")}<span>原始采样最高值 · ${escapeHtml(formatDateTime(rawPeak.ts))}</span><strong>定位峰值</strong></button>` : ""}
           <div class="network-history-chart-wrap">
             <canvas class="network-history-chart" data-network-detail-chart aria-label="网络吞吐历史趋势"></canvas>
             <div class="network-history-tooltip" data-network-detail-tooltip hidden></div>
@@ -1657,6 +1674,58 @@
     }
   }
 
+  function networkPeakCanvasX(points, peakPoint, width) {
+    if (!points.length || !peakPoint) return null;
+    const first = points[0].ts;
+    const last = points[points.length - 1].ts;
+    const span = Math.max(1, last - first);
+    return Math.max(0, Math.min(1, (peakPoint.ts - first) / span)) * width;
+  }
+
+  function drawNetworkPeakMarker(canvas, points, peakPoint, max) {
+    if (!canvas || !points.length || !peakPoint) return;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const context = canvas.getContext("2d");
+    context.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const padding = 15;
+    const x = networkPeakCanvasX(points, peakPoint, rect.width);
+    if (!Number.isFinite(x)) return;
+    const normalized = Math.max(0, Math.min(max, peakPoint.total)) / max;
+    const y = rect.height - padding - normalized * (rect.height - padding * 2);
+    context.save();
+    context.setLineDash([4, 4]);
+    context.strokeStyle = "rgba(241,185,76,0.68)";
+    context.lineWidth = 1;
+    context.beginPath();
+    context.moveTo(x, padding);
+    context.lineTo(x, rect.height - padding);
+    context.stroke();
+    context.restore();
+    context.beginPath();
+    context.arc(x, y, 4, 0, Math.PI * 2);
+    context.fillStyle = "#f1b94c";
+    context.fill();
+    context.beginPath();
+    context.arc(x, y, 7, 0, Math.PI * 2);
+    context.strokeStyle = "rgba(241,185,76,0.45)";
+    context.lineWidth = 1;
+    context.stroke();
+    const label = `PEAK ${formatThroughput(peakPoint.total)}`;
+    context.font = '9px Consolas, monospace';
+    const labelWidth = context.measureText(label).width + 12;
+    const labelX = Math.max(4, Math.min(rect.width - labelWidth - 4, x + 9));
+    const labelY = Math.max(4, y - 27);
+    context.fillStyle = "rgba(33,28,18,0.96)";
+    context.fillRect(labelX, labelY, labelWidth, 18);
+    context.strokeStyle = "rgba(241,185,76,0.55)";
+    context.strokeRect(labelX + 0.5, labelY + 0.5, labelWidth - 1, 17);
+    context.fillStyle = "#f1d089";
+    context.textBaseline = "middle";
+    context.fillText(label, labelX + 6, labelY + 9);
+  }
+
   function drawNetworkDetailChart() {
     const canvas = $("canvas[data-network-detail-chart]");
     if (!canvas) return;
@@ -1668,7 +1737,12 @@
     const selectedIndex = selected
       ? points.findIndex((point) => point.ts === selected.ts)
       : null;
-    const max = Math.max(1, ...points.map((point) => point.total)) * 1.12;
+    const peakPoint = networkPeakPoint();
+    const max = Math.max(
+      1,
+      ...points.map((point) => point.total),
+      Number(peakPoint?.total) || 0,
+    ) * 1.12;
     const render = (markerIndex = selectedIndex) => {
       drawSeriesCanvas(
         canvas,
@@ -1692,6 +1766,7 @@
         ],
         { grid: true, padding: 15, max, markerIndex },
       );
+      drawNetworkPeakMarker(canvas, points, peakPoint, max);
     };
     render();
     const tooltip = $("[data-network-detail-tooltip]");
@@ -1703,13 +1778,15 @@
         Math.min(1, (event.clientX - bounds.left) / bounds.width),
       );
       const index = Math.round(ratio * (points.length - 1));
+      const peakX = networkPeakCanvasX(points, peakPoint, bounds.width);
+      const nearPeak = peakPoint && Math.abs(event.clientX - bounds.left - peakX) <= 14;
       const point = points[index];
       render(index);
       tooltip.innerHTML = `
-        <strong>${escapeHtml(formatDateTime(point.ts))}</strong>
-        <span>总吞吐 ${formatThroughput(point.total)}</span>
-        <span>RX ${formatThroughput(point.rx)}</span>
-        <span>TX ${formatThroughput(point.tx)}</span>
+        <strong>${escapeHtml(formatDateTime(nearPeak ? peakPoint.ts : point.ts))}</strong>
+        <span>${nearPeak ? "最高峰值" : "总吞吐"} ${formatThroughput(nearPeak ? peakPoint.total : point.total)}</span>
+        <span>RX ${formatThroughput(nearPeak ? peakPoint.rx : point.rx)}</span>
+        <span>TX ${formatThroughput(nearPeak ? peakPoint.tx : point.tx)}</span>
       `;
       tooltip.style.left = `${Math.min(bounds.width - 168, Math.max(8, event.clientX - bounds.left + 12))}px`;
       tooltip.style.top = `${Math.max(8, event.clientY - bounds.top - 70)}px`;
@@ -1725,8 +1802,12 @@
         0,
         Math.min(1, (event.clientX - bounds.left) / bounds.width),
       );
+      const peakX = networkPeakCanvasX(points, peakPoint, bounds.width);
+      const nearPeak = peakPoint && Math.abs(event.clientX - bounds.left - peakX) <= 14;
       const index = Math.round(ratio * (points.length - 1));
       state.networkHistorySelectedTs = points[index].ts;
+      state.networkHistoryPeakSelected = Boolean(nearPeak);
+      if (nearPeak) state.networkHistorySelectedTs = peakPoint.ts;
       const selection = $("#networkHistorySelection");
       if (selection) {
         selection.innerHTML = networkHistorySelectionHtml(points);
@@ -1736,6 +1817,23 @@
     };
   }
 
+  function selectNetworkPeak() {
+    const peakPoint = networkPeakPoint();
+    if (!peakPoint) return;
+    state.networkHistoryPeakSelected = true;
+    state.networkHistorySelectedTs = peakPoint.ts;
+    const points = aggregateNetworkHistory(
+      state.networkHistoryData,
+      state.networkHistoryRange,
+    );
+    const selection = $("#networkHistorySelection");
+    if (selection) {
+      selection.innerHTML = networkHistorySelectionHtml(points);
+      refreshIcons(selection);
+    }
+    drawNetworkDetailChart();
+  }
+
   async function loadNetworkHistory(minutes) {
     const selected = Number(minutes) || Number(settingValue("ui_history_minutes", 30));
     const requestId = ++state.networkHistoryRequestId;
@@ -1743,6 +1841,7 @@
     state.networkHistoryData = null;
     state.networkHistoryPeak = null;
     state.networkHistorySelectedTs = null;
+    state.networkHistoryPeakSelected = false;
     state.networkHistoryLoading = true;
     renderNetworkHistoryModal();
     try {
@@ -4676,6 +4775,8 @@
           );
         } else if (action === "network-history-range") {
           await loadNetworkHistory(Number(actionElement.dataset.minutes));
+        } else if (action === "network-select-peak") {
+          selectNetworkPeak();
         } else if (action === "scan-network" || action === "scan-network-inline") {
           await openScanModal();
         } else if (action === "refresh-discovery") {

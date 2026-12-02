@@ -675,12 +675,36 @@ class Database:
                 """,
                 (since,),
             ).fetchone()
-        if not row:
-            return None
-        return {
+            if not row:
+                return None
+            nodes = connection.execute(
+                """
+                SELECT
+                    m.node_id AS id,
+                    n.name,
+                    n.host,
+                    m.rx_rate AS rx,
+                    m.tx_rate AS tx,
+                    COALESCE(m.rx_rate, 0) + COALESCE(m.tx_rate, 0) AS total
+                FROM metrics_history m
+                JOIN nodes n ON n.id = m.node_id
+                WHERE m.ts = ?
+                ORDER BY total DESC, m.node_id
+                """,
+                (row["ts"],),
+            ).fetchall()
+        result = {
             key: round(value, 1) if isinstance(value, float) else value
             for key, value in dict(row).items()
         }
+        result["nodes"] = [
+            {
+                key: round(value, 1) if isinstance(value, float) else value
+                for key, value in dict(node).items()
+            }
+            for node in nodes
+        ]
+        return result
 
     def prune_history(self, retention_hours: int) -> int:
         cutoff = _now() - retention_hours * 3600
