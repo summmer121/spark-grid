@@ -38,13 +38,18 @@
       prompt: "",
       negativePrompt: "",
       model: "",
+      ratio: "1:1",
+      quality: "1024",
       size: "1024x1024",
       count: 1,
       steps: "",
       guidance: "",
       seed: "",
+      styleLevel: "3",
       busy: false,
       images: [],
+      tasks: [],
+      activeTaskId: null,
       lastError: "",
       metrics: null,
     },
@@ -3265,20 +3270,41 @@
     refreshIcons($("#content"));
   }
 
+  function aigcSizeForSettings(ratio, quality) {
+    const [ratioWidth, ratioHeight] = String(ratio || "1:1")
+      .split(":")
+      .map((value) => Math.max(1, Number(value) || 1));
+    const longEdge = Math.max(256, Math.min(2048, Number(quality) || 1024));
+    let width;
+    let height;
+    if (ratioWidth >= ratioHeight) {
+      width = longEdge;
+      height = Math.round((longEdge * ratioHeight) / ratioWidth / 8) * 8;
+    } else {
+      height = longEdge;
+      width = Math.round((longEdge * ratioWidth) / ratioHeight / 8) * 8;
+    }
+    return `${Math.max(256, width)}x${Math.max(256, height)}`;
+  }
+
+  function aigcImageSource(image) {
+    return `data:${image.mime_type || "image/png"};base64,${image.b64_json}`;
+  }
+
   function aigcGalleryHtml() {
     const images = state.aigc.images || [];
     if (!images.length) {
       return `
         <div class="aigc-empty">
           ${icon("image-plus")}
-          <strong>等待生成图片</strong>
-          <span>输入提示词后生成结果会显示在这里</span>
+          <strong>暂无任务</strong>
+          <span>创建任务后，生成结果会显示在这里</span>
         </div>
       `;
     }
     return images.map((image, index) => {
       const mime = image.mime_type || "image/png";
-      const source = `data:${mime};base64,${image.b64_json}`;
+      const source = aigcImageSource(image);
       return `
         <figure class="aigc-result">
           <img src="${source}" alt="AIGC 生成结果 ${index + 1}">
@@ -3297,6 +3323,53 @@
     }).join("");
   }
 
+  function aigcTaskListHtml() {
+    const tasks = state.aigc.tasks || [];
+    if (!tasks.length) {
+      return `<div class="aigc-task-empty">${icon("archive-x")}<span>暂无历史任务</span></div>`;
+    }
+    return tasks.map((task) => {
+      const firstImage = task.images?.[0];
+      const source = firstImage ? aigcImageSource(firstImage) : "";
+      const active = Number(state.aigc.activeTaskId) === Number(task.id);
+      return `
+        <article class="aigc-task-card ${active ? "active" : ""}">
+          <div class="aigc-task-top">
+            <span class="aigc-task-status">成功</span>
+            <span>${escapeHtml(formatDateTime(task.created_at))}</span>
+          </div>
+          <div class="aigc-task-body">
+            ${source ? `<img src="${source}" alt="">` : ""}
+            <div>
+              <strong>${escapeHtml(task.prompt)}</strong>
+              <span>${escapeHtml(task.size)} · ${task.images.length} 张 · ${(Number(task.metrics?.total_ms) / 1000).toFixed(2)} s</span>
+            </div>
+          </div>
+          <div class="aigc-task-actions">
+            <button class="button ghost compact" data-action="aigc-use-task" data-id="${task.id}">${icon("eye")}<span>使用</span></button>
+            ${source ? `<a class="button ghost compact" href="${source}" download="spark-grid-aigc-task-${task.id}.png">${icon("download")}<span>下载</span></a>` : ""}
+            <button class="button ghost compact danger" data-action="aigc-delete-task" data-id="${task.id}">${icon("trash-2")}<span>删除</span></button>
+          </div>
+        </article>
+      `;
+    }).join("");
+  }
+
+  function patchAigcSizeSummary() {
+    const size = aigcSizeForSettings(
+      state.aigc.ratio,
+      state.aigc.quality,
+    );
+    state.aigc.size = size;
+    $$("[data-aigc-size]").forEach((element) => {
+      element.textContent = size;
+    });
+    const summary = $("[data-aigc-summary]");
+    if (summary) {
+      summary.textContent = `${size} · ${state.aigc.count} 张 · ${state.aigc.model || "默认模型"}`;
+    }
+  }
+
   function renderAigc() {
     const info = state.aigcInfo;
     const models = info?.models || [];
@@ -3304,80 +3377,136 @@
     const modelOptions = models
       .map((model) => `<option value="${escapeHtml(model)}"></option>`)
       .join("");
-    const sizes = [
-      ["512x512", "512 × 512"],
-      ["768x768", "768 × 768"],
-      ["1024x1024", "1024 × 1024"],
-      ["1328x1328", "1328 × 1328"],
-      ["1536x1024", "1536 × 1024"],
-      ["1024x1536", "1024 × 1536"],
+    const ratioOptions = [
+      ["1:1", "1:1"],
+      ["4:3", "4:3"],
+      ["3:4", "3:4"],
+      ["16:9", "16:9"],
+      ["9:16", "9:16"],
+    ];
+    const qualityOptions = [
+      ["512", "标清"],
+      ["1024", "高清"],
+      ["1328", "超清"],
+    ];
+    const styleOptions = [
+      ["1", "低"],
+      ["3", "中"],
+      ["5", "高"],
+      ["7", "强烈"],
     ];
     const busy = state.aigc.busy;
     const connecting = state.aigc.connecting;
-    const metrics = state.aigc.metrics;
     const connected = info?.available && info.endpoint === state.aigc.endpoint;
+    const currentSize = aigcSizeForSettings(
+      state.aigc.ratio,
+      state.aigc.quality,
+    );
+    const activeTask = state.aigc.tasks.find(
+      (task) => Number(task.id) === Number(state.aigc.activeTaskId),
+    );
+    const metrics = activeTask?.metrics || state.aigc.metrics;
     $("#content").innerHTML = `
       ${pageHead(
         "AIGC 图像测试",
-        state.aigc.endpoint
-          ? (connected ? `已连接 ${info.endpoint}` : "已配置自定义图片服务")
-          : "配置自定义图片服务",
+        connected ? `已连接 ${info.endpoint}` : "自定义 vLLM-Omni 图片服务",
         `<button class="button ghost compact" data-action="aigc-connect">${icon(connecting ? "loader-circle" : "plug", connecting ? "spin" : "")}<span>${connecting ? "连接中" : "连接服务"}</span></button>`,
         "aigc",
       )}
       ${state.aigc.lastError ? `<div class="chat-offline">${icon("triangle-alert")}<span>${escapeHtml(state.aigc.lastError)}</span></div>` : ""}
-      <section class="aigc-layout">
-        <div class="aigc-panel">
-          <form id="aigcForm" class="aigc-generator">
-            <div class="aigc-prompt-head">
-              <span>${icon("wand-sparkles")} 图片提示词</span>
-              <small>QWEN IMAGE · VLLM-OMNI</small>
+      <form id="aigcForm" class="aigc-workbench">
+        <aside class="aigc-controls">
+          <section class="aigc-control-section">
+            <div class="aigc-control-title"><span>比例</span><small data-aigc-size>${escapeHtml(currentSize)}</small></div>
+            <div class="aigc-ratio-grid">
+              ${ratioOptions.map(([value, label]) => `
+                <label class="aigc-ratio-option">
+                  <input type="radio" name="ratio" value="${value}" ${state.aigc.ratio === value ? "checked" : ""}>
+                  <span><i style="aspect-ratio:${value.replace(":", "/")}"></i><strong>${label}</strong></span>
+                </label>
+              `).join("")}
             </div>
-            <textarea id="aigcPrompt" name="prompt" rows="4" maxlength="4000" placeholder="描述要生成的画面、主体、风格、构图、光线和细节">${escapeHtml(state.aigc.prompt)}</textarea>
-            <div class="aigc-generate-actions">
-              <span class="chat-hint">${selectedModel ? `模型 ${escapeHtml(selectedModel)}` : "使用服务默认模型"}</span>
-              <button class="primary-button" type="submit" ${busy || !state.aigc.endpoint ? "disabled" : ""}>
-                ${icon(busy ? "loader-circle" : "sparkles", busy ? "spin" : "")}
-                <span>${busy ? "生成中" : "生成图片"}</span>
-              </button>
+          </section>
+          <section class="aigc-control-section">
+            <div class="aigc-control-title"><span>模型</span><small>QWEN IMAGE</small></div>
+            <label class="field"><span>模型名称</span><input class="text-input" name="model" list="aigcModels" value="${escapeHtml(selectedModel)}" placeholder="可选，默认使用服务模型"><datalist id="aigcModels">${modelOptions}</datalist></label>
+            <div class="aigc-model-state ${connected ? "connected" : ""}">
+              <span></span>
+              <strong>${connected ? `${models.length} 个模型可用` : "等待连接服务"}</strong>
             </div>
-          </form>
-          <div class="aigc-gallery ${busy ? "busy" : ""}">
-            ${busy ? `<div class="aigc-generating">${icon("loader-circle", "spin")}<strong>正在生成图片</strong><span>${escapeHtml(state.aigc.size)} · ${state.aigc.count} 张</span></div>` : aigcGalleryHtml()}
-          </div>
-        </div>
-        <aside class="aigc-options">
-          <div class="aigc-options-head"><span>生成参数</span><small>GENERATION</small></div>
-          <div class="aigc-connection">
-            <div class="aigc-connection-head">
-              <span>自定义服务</span>
-              <small class="${connected ? "connected" : ""}">${connected ? "已连接" : "未连接"}</small>
-            </div>
-            <label class="field"><span>API Base URL</span><input class="text-input" id="aigcEndpoint" name="endpoint" form="aigcForm" value="${escapeHtml(state.aigc.endpoint)}" placeholder="http://192.168.10.11:8000/v1"></label>
-            <label class="field"><span>API Key</span><input class="text-input" id="aigcApiKey" name="api_key" form="aigcForm" type="password" autocomplete="new-password" spellcheck="false" value="${escapeHtml(state.aigc.apiKey)}" placeholder="可留空"></label>
-            <button class="button secondary compact" type="button" data-action="aigc-connect" ${connecting ? "disabled" : ""}>${icon(connecting ? "loader-circle" : "plug", connecting ? "spin" : "")}<span>${connecting ? "连接中" : "获取模型列表"}</span></button>
-          </div>
-          <label class="field"><span>模型</span><input class="text-input" name="model" form="aigcForm" list="aigcModels" value="${escapeHtml(selectedModel)}" placeholder="可选，留空使用服务默认模型"><datalist id="aigcModels">${modelOptions}</datalist></label>
-          <div class="aigc-option-grid">
-            <label class="field"><span>尺寸</span><select class="select" name="size" form="aigcForm">${sizes.map(([value, label]) => `<option value="${value}" ${state.aigc.size === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
-            <label class="field"><span>数量</span><select class="select" name="count" form="aigcForm">${[1, 2, 3, 4].map((count) => `<option value="${count}" ${Number(state.aigc.count) === count ? "selected" : ""}>${count} 张</option>`).join("")}</select></label>
-          </div>
-          <label class="field"><span>负面提示词</span><textarea class="textarea aigc-negative" name="negative_prompt" form="aigcForm" rows="3" maxlength="4000" placeholder="不希望出现的元素、风格或质量问题">${escapeHtml(state.aigc.negativePrompt)}</textarea></label>
-          <details class="aigc-advanced">
-            <summary>高级参数</summary>
+          </section>
+          <section class="aigc-control-section">
+            <div class="aigc-control-title"><span>参数</span><small>PARAMETERS</small></div>
+            <label class="field"><span>画质</span><select class="select" name="quality">${qualityOptions.map(([value, label]) => `<option value="${value}" ${state.aigc.quality === value ? "selected" : ""}>${label} · ${value}px</option>`).join("")}</select></label>
             <div class="aigc-option-grid">
-              <label class="field"><span>推理步数</span><input class="text-input" name="num_inference_steps" form="aigcForm" inputmode="numeric" value="${escapeHtml(state.aigc.steps)}" placeholder="模型默认"></label>
-              <label class="field"><span>引导系数</span><input class="text-input" name="guidance_scale" form="aigcForm" inputmode="decimal" value="${escapeHtml(state.aigc.guidance)}" placeholder="模型默认"></label>
+              <label class="field"><span>数量</span><select class="select" name="count">${[1, 2, 3, 4].map((count) => `<option value="${count}" ${Number(state.aigc.count) === count ? "selected" : ""}>${count} 张</option>`).join("")}</select></label>
+              <label class="field"><span>推理步数</span><input class="text-input" name="steps" inputmode="numeric" value="${escapeHtml(state.aigc.steps)}" placeholder="默认"></label>
             </div>
-            <label class="field"><span>随机种子</span><input class="text-input" name="seed" form="aigcForm" inputmode="numeric" value="${escapeHtml(state.aigc.seed)}" placeholder="留空随机"></label>
+            <label class="field"><span>随机种子</span><input class="text-input" name="seed" inputmode="numeric" value="${escapeHtml(state.aigc.seed)}" placeholder="留空随机"></label>
+          </section>
+          <section class="aigc-control-section">
+            <div class="aigc-control-title"><span>风格化</span><small>GUIDANCE</small></div>
+            <div class="aigc-segments">
+              ${styleOptions.map(([value, label]) => `
+                <label>
+                  <input type="radio" name="style_level" value="${value}" ${state.aigc.styleLevel === value ? "checked" : ""}>
+                  <span>${label}</span>
+                </label>
+              `).join("")}
+            </div>
+          </section>
+          <details class="aigc-connection" open>
+            <summary><span>服务设置</span><small class="${connected ? "connected" : ""}">${connected ? "已连接" : "自定义"}</small></summary>
+            <label class="field"><span>API Base URL</span><input class="text-input" id="aigcEndpoint" name="endpoint" value="${escapeHtml(state.aigc.endpoint)}" placeholder="http://192.168.10.11:8000/v1"></label>
+            <label class="field"><span>API Key</span><input class="text-input" id="aigcApiKey" name="api_key" type="password" autocomplete="new-password" spellcheck="false" value="${escapeHtml(state.aigc.apiKey)}" placeholder="可留空"></label>
+            <button class="button secondary compact" type="button" data-action="aigc-connect" ${connecting ? "disabled" : ""}>${icon(connecting ? "loader-circle" : "plug", connecting ? "spin" : "")}<span>${connecting ? "连接中" : "获取模型列表"}</span></button>
           </details>
-          <div class="aigc-metrics">
-            <div><span>耗时</span><strong>${metrics ? `${(Number(metrics.total_ms) / 1000).toFixed(2)} s` : "—"}</strong></div>
-            <div><span>数量</span><strong>${metrics ? metrics.count : "—"}</strong></div>
-            <div><span>尺寸</span><strong>${metrics?.size || "—"}</strong></div>
-          </div>
         </aside>
-      </section>
+        <section class="aigc-workarea">
+          <div class="aigc-mode-line">
+            <span class="active">${icon("image")}文生图</span>
+            <small>生成类似风格或类型图像 · 不包含翻译功能</small>
+          </div>
+          <div class="aigc-compose">
+            <div class="aigc-compose-head">
+              <strong>提示词</strong>
+              <small>PROMPT</small>
+            </div>
+            <textarea id="aigcPrompt" name="prompt" rows="5" maxlength="4000" placeholder="例如：a futuristic city at night, cinematic lighting, ultra detailed">${escapeHtml(state.aigc.prompt)}</textarea>
+            <div class="aigc-compose-head negative">
+              <strong>忽略元素</strong>
+              <small>NEGATIVE PROMPT · 可选</small>
+            </div>
+            <textarea class="aigc-negative" name="negative_prompt" rows="3" maxlength="4000" placeholder="例如：car, text, watermark, low quality">${escapeHtml(state.aigc.negativePrompt)}</textarea>
+            <div class="aigc-suggestions">
+              ${["鸟瞰香港", "年迈的老人", "中世纪古堡", "可爱的小猫", "蓝色动漫女孩", "吃西瓜小女孩"].map((prompt) => `<button type="button" data-action="aigc-suggestion" data-prompt="${escapeHtml(prompt)}">${escapeHtml(prompt)}</button>`).join("")}
+            </div>
+            <div class="aigc-create-row">
+              <button class="primary-button" type="submit" ${busy || !state.aigc.endpoint ? "disabled" : ""}>${icon(busy ? "loader-circle" : "image-plus", busy ? "spin" : "")}<span>${busy ? "创建中" : "创建任务"}</span></button>
+              <span data-aigc-summary>${escapeHtml(currentSize)} · ${state.aigc.count} 张 · ${escapeHtml(selectedModel || "默认模型")}</span>
+            </div>
+          </div>
+          <section class="aigc-task-section">
+            <div class="aigc-task-head">
+              <div><strong>创建任务</strong><small>${metrics ? `${(Number(metrics.total_ms) / 1000).toFixed(2)} s` : "等待创建"}</small></div>
+              <button class="button ghost compact" type="button" data-action="aigc-refresh">${icon("refresh-cw")}<span>刷新</span></button>
+            </div>
+            <div class="aigc-gallery ${busy ? "busy" : ""}">
+              ${busy ? `<div class="aigc-generating">${icon("loader-circle", "spin")}<strong>正在生成图片</strong><span>${escapeHtml(currentSize)} · ${state.aigc.count} 张</span></div>` : aigcGalleryHtml()}
+            </div>
+          </section>
+          <section class="aigc-task-section">
+            <div class="aigc-task-head">
+              <div><strong>任务列表</strong><small>总计 ${state.aigc.tasks.length}</small></div>
+              <div class="aigc-task-tools">
+                <button class="button ghost compact" type="button" data-action="aigc-refresh">${icon("refresh-cw")}<span>刷新</span></button>
+                <button class="button ghost compact danger" type="button" data-action="aigc-clear-tasks" ${state.aigc.tasks.length ? "" : "disabled"}>${icon("trash-2")}<span>清空</span></button>
+              </div>
+            </div>
+            <div class="aigc-task-list">${aigcTaskListHtml()}</div>
+          </section>
+        </section>
+      </form>
     `;
     refreshIcons($("#content"));
   }
@@ -3457,11 +3586,17 @@
     }
     state.aigc.prompt = prompt;
     state.aigc.model = String(data.get("model") || "").trim();
-    state.aigc.size = String(data.get("size") || "1024x1024");
+    state.aigc.ratio = String(data.get("ratio") || "1:1");
+    state.aigc.quality = String(data.get("quality") || "1024");
+    state.aigc.size = aigcSizeForSettings(
+      state.aigc.ratio,
+      state.aigc.quality,
+    );
     state.aigc.count = Number(data.get("count") || 1);
     state.aigc.negativePrompt = String(data.get("negative_prompt") || "").trim();
-    state.aigc.steps = String(data.get("num_inference_steps") || "").trim();
-    state.aigc.guidance = String(data.get("guidance_scale") || "").trim();
+    state.aigc.steps = String(data.get("steps") || "").trim();
+    state.aigc.styleLevel = String(data.get("style_level") || "3");
+    state.aigc.guidance = state.aigc.styleLevel;
     state.aigc.seed = String(data.get("seed") || "").trim();
     state.aigc.busy = true;
     state.aigc.lastError = "";
@@ -3485,6 +3620,20 @@
       });
       state.aigc.images = result.images || [];
       state.aigc.metrics = result.metrics || null;
+      const task = {
+        id: Date.now(),
+        created_at: Math.floor(Date.now() / 1000),
+        prompt: state.aigc.prompt,
+        negative_prompt: state.aigc.negativePrompt,
+        model: state.aigc.model,
+        size: state.aigc.size,
+        count: state.aigc.count,
+        images: state.aigc.images,
+        metrics: state.aigc.metrics,
+      };
+      state.aigc.tasks.unshift(task);
+      state.aigc.tasks = state.aigc.tasks.slice(0, 8);
+      state.aigc.activeTaskId = task.id;
       showToast(`已生成 ${state.aigc.images.length} 张图片`, "success");
     } catch (error) {
       state.aigc.lastError = error.message;
@@ -5131,6 +5280,39 @@
           await sendChat();
         } else if (action === "aigc-connect") {
           await loadAigcInfo();
+        } else if (action === "aigc-refresh") {
+          renderAigc();
+        } else if (action === "aigc-suggestion") {
+          state.aigc.prompt = actionElement.dataset.prompt || "";
+          const promptInput = $("#aigcPrompt");
+          if (promptInput) promptInput.value = state.aigc.prompt;
+        } else if (action === "aigc-use-task") {
+          const task = state.aigc.tasks.find(
+            (item) => Number(item.id) === Number(actionElement.dataset.id),
+          );
+          if (task) {
+            state.aigc.activeTaskId = task.id;
+            state.aigc.images = task.images || [];
+            state.aigc.metrics = task.metrics || null;
+            renderAigc();
+          }
+        } else if (action === "aigc-delete-task") {
+          state.aigc.tasks = state.aigc.tasks.filter(
+            (item) => Number(item.id) !== Number(actionElement.dataset.id),
+          );
+          if (Number(state.aigc.activeTaskId) === Number(actionElement.dataset.id)) {
+            const next = state.aigc.tasks[0];
+            state.aigc.activeTaskId = next?.id || null;
+            state.aigc.images = next?.images || [];
+            state.aigc.metrics = next?.metrics || null;
+          }
+          renderAigc();
+        } else if (action === "aigc-clear-tasks") {
+          state.aigc.tasks = [];
+          state.aigc.activeTaskId = null;
+          state.aigc.images = [];
+          state.aigc.metrics = null;
+          renderAigc();
         } else if (action === "key-refresh") {
           await loadKeyInfo();
         } else if (action === "key-toggle-visible") {
@@ -5186,7 +5368,16 @@
 
     document.addEventListener("change", async (event) => {
       const target = event.target;
-      if (target.matches("[data-select-node]")) {
+      if (target.closest("#aigcForm")) {
+        if (target.name === "ratio") state.aigc.ratio = target.value;
+        else if (target.name === "quality") state.aigc.quality = target.value;
+        else if (target.name === "count") state.aigc.count = Number(target.value) || 1;
+        else if (target.name === "style_level") state.aigc.styleLevel = target.value;
+        else if (target.name === "model") state.aigc.model = target.value.trim();
+        if (["ratio", "quality", "count", "model"].includes(target.name)) {
+          patchAigcSizeSummary();
+        }
+      } else if (target.matches("[data-select-node]")) {
         const id = Number(target.dataset.selectNode);
         if (target.checked) state.selectedNodes.add(id);
         else state.selectedNodes.delete(id);
@@ -5383,6 +5574,12 @@
     state.modelOverview = null;
     state.modelLogs = [];
     state.modelLogsUpdatedAt = 0;
+    state.aigc.apiKey = "";
+    state.aigc.images = [];
+    state.aigc.tasks = [];
+    state.aigc.activeTaskId = null;
+    state.aigc.metrics = null;
+    state.aigc.lastError = "";
     state.clusterHistory = null;
     state.clusterNetworkSeries = null;
     state.clusterHistoryLoadedAt = 0;
