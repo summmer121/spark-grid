@@ -37,6 +37,7 @@ from .model_control import ModelControl, ModelControlError
 from .model_monitor import ModelMonitor
 from .runtime_config import RuntimeConfig
 from .ssh_runner import SSHError, probe_via_ssh
+from .update import UpdateError, UpdateManager
 
 
 LOGGER = logging.getLogger("spark-grid")
@@ -220,6 +221,7 @@ class SparkGridApp:
         self.model_monitor = ModelMonitor(self.db, self.config)
         self.model_control = ModelControl(self.db, self.config)
         self.model_chat = ModelChat(self.db, self.config, self.model_control)
+        self.updates = UpdateManager(settings)
 
     def start(self) -> None:
         self.collector.start()
@@ -540,11 +542,15 @@ class SparkGridHandler(BaseHTTPRequestHandler):
                 )
                 return
             if parsed.path == "/api/bootstrap":
+                update_status = self.app.updates.status()
                 self._json(
                     {
                         "setup_required": self.app.db.count_users() == 0,
                         "version": __version__,
                         "service": "spark-grid",
+                        "commit": update_status["commit"],
+                        "commit_short": update_status["commit_short"],
+                        "update_enabled": update_status["enabled"],
                     }
                 )
                 return
@@ -661,6 +667,8 @@ class SparkGridHandler(BaseHTTPRequestHandler):
                     self._json({"logs": self.app.db.list_audit(150)})
                 elif parsed.path == "/api/settings":
                     self._json(self.app.config.public_payload())
+                elif parsed.path == "/api/update":
+                    self._json(self.app.updates.status())
                 elif parsed.path == "/api/export/nodes":
                     self._export_nodes_csv()
                 else:
@@ -690,6 +698,30 @@ class SparkGridHandler(BaseHTTPRequestHandler):
             if path == "/api/logout":
                 self.app.db.delete_session(session["token_hash"])
                 self._json({"ok": True}, set_cookie=self._cleared_cookie())
+                return
+            if path == "/api/update/check":
+                self._read_json(optional=True)
+                result = self.app.updates.check()
+                self.app.db.add_audit(
+                    user,
+                    "update.check",
+                    "github",
+                    result.get("remote_commit_short") or "",
+                    self.client_address[0],
+                )
+                self._json(result)
+                return
+            if path == "/api/update/apply":
+                self._read_json(optional=True)
+                result = self.app.updates.start_apply()
+                self.app.db.add_audit(
+                    user,
+                    "update.apply",
+                    "github",
+                    result.get("remote_commit_short") or "",
+                    self.client_address[0],
+                )
+                self._json(result, status=202)
                 return
             if path == "/api/nodes":
                 self._create_node(user)
@@ -839,6 +871,8 @@ class SparkGridHandler(BaseHTTPRequestHandler):
                 )
                 return
             self._error(404, "接口不存在")
+        except UpdateError as exc:
+            self._error(exc.status, str(exc))
         except ValueError as exc:
             self._error(400, str(exc) or "请求内容无效")
         except (BrokenPipeError, ConnectionResetError):

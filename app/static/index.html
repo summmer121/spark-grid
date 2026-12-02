@@ -7,7 +7,7 @@
   <meta name="theme-color" content="#0b0e0f">
   <title>Spark Grid</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/css/app.css?v=20261126-02">
+  <link rel="stylesheet" href="/css/app.css?v=20261202-01">
 </head>
 <body>
   <div id="bootScreen" class="boot-screen">
@@ -98,7 +98,7 @@
         <div class="brand-mark"><span></span><span></span><span></span><span></span></div>
         <div>
           <strong>SPARK GRID</strong>
-          <span>集群监控中心</span>
+          <span id="appVersionSide">集群监控中心</span>
         </div>
       </div>
       <nav class="main-nav cluster-nav" aria-label="集群导航">
@@ -189,6 +189,10 @@
         </div>
         <div class="topbar-actions">
           <div class="live-indicator"><span></span> LIVE</div>
+          <button class="version-pill" id="appVersionButton" data-action="open-update" title="版本与在线更新">
+            <i data-lucide="git-branch"></i>
+            <strong id="appVersionTop">v—</strong>
+          </button>
           <span class="last-update" id="lastUpdate">正在同步</span>
           <button class="icon-button" data-action="refresh-all" title="立即刷新" aria-label="立即刷新">
             <i data-lucide="refresh-cw"></i>
@@ -207,6 +211,6 @@
   <div id="toastRoot" class="toast-root" aria-live="polite"></div>
 
   <script src="/vendor/lucide.min.js"></script>
-  <script src="/js/app.js?v=20261126-02"></script>
+  <script src="/js/app.js?v=20261202-01"></script>
 </body>
 </html>

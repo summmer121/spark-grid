@@ -42,6 +42,11 @@ from app.ssh_runner import (
     _ssh_base,
     probe_via_ssh,
 )
+from app.update import (
+    UpdateError,
+    changed_paths_require_restart,
+    normalize_repo_url,
+)
 
 
 class AuthTests(unittest.TestCase):
@@ -50,6 +55,32 @@ class AuthTests(unittest.TestCase):
         self.assertTrue(verify_password("a-long-test-password", encoded))
         self.assertFalse(verify_password("wrong-password", encoded))
         self.assertNotIn("a-long-test-password", encoded)
+
+
+class UpdateTests(unittest.TestCase):
+    def test_rejects_non_github_or_credentialed_urls(self) -> None:
+        self.assertEqual(
+            normalize_repo_url("https://github.com/summmer121/spark-grid"),
+            "https://github.com/summmer121/spark-grid.git",
+        )
+        for value in (
+            "http://github.com/summmer121/spark-grid.git",
+            "https://token@github.com/summmer121/spark-grid.git",
+            "https://example.com/summmer121/spark-grid.git",
+            "git@github.com:summmer121/spark-grid.git",
+        ):
+            with self.assertRaises(UpdateError):
+                normalize_repo_url(value)
+
+    def test_restart_only_for_runtime_changes(self) -> None:
+        self.assertFalse(
+            changed_paths_require_restart(
+                ["app/static/js/app.js", "README.md", "tests/test_core.py"]
+            )
+        )
+        self.assertTrue(
+            changed_paths_require_restart(["app/main.py"])
+        )
 
 
 class DatabaseTests(unittest.TestCase):
@@ -444,6 +475,10 @@ class DeploymentConfigTests(unittest.TestCase):
         self.assertIn("@SPARK_TLS_PROXY@", tls_unit)
         self.assertIn("SPARK_DATABASE_PATH", system_installer)
         self.assertIn("SPARK_CREDENTIAL_KEY_FILE", system_installer)
+        self.assertIn("data-network-summary-chart", frontend)
+        self.assertIn('action === "open-network-history"', frontend)
+        self.assertIn('action === "network-history-range"', frontend)
+        self.assertIn("networkHistorySelectionHtml", frontend)
         self.assertIn("resolvedOptions().timeZone", frontend)
         self.assertNotIn('ui_timezone", "Asia/Shanghai"', frontend)
         self.assertNotIn("/home/spark/spark-monitor", system_unit)
@@ -999,6 +1034,18 @@ class HttpIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         status, _ = self.request("/api/session")
         self.assertEqual(status, 401)
+
+    def test_update_status_requires_auth_and_reports_version(self) -> None:
+        status, _ = self.request("/api/update")
+        self.assertEqual(status, 401)
+
+        self.login()
+        status, info = self.request("/api/update")
+        self.assertEqual(status, 200)
+        self.assertEqual(info["version"], "0.2.0")
+        self.assertEqual(info["branch"], "main")
+        self.assertIn("repo_url", info)
+        self.assertIn("task", info)
 
     def test_model_key_management_is_read_only(self) -> None:
         self.login()

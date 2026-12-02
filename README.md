@@ -18,6 +18,7 @@ Spark Grid 是一个面向可 SSH 管理的 Linux GPU 集群的轻量监控平�
 - 会话测试：对话式验证推理服务，实时显示输入 / 输出 token、TTFT、总耗时与吞吐
 - API Key 管理：查看服务端当前 Key、来源、Endpoint，一键复制 curl 示例
 - 告警规则在线查看与修改，支持一键恢复默认
+- 版本号展示、GitHub 在线检查与快进更新
 - 内置界面帮助：各页面和关键面板标题旁的 `?` 弹出机制说明
 - 响应式布局，支持桌面、平板和手机
 
@@ -75,6 +76,25 @@ http://<center-host>:<SPARK_MONITOR_PORT>
 ```
 
 日志和 PID 路径分别由 `SPARK_LOG_FILE`、`SPARK_PID_FILE` 控制。相对路径以项目根目录解析，健康检查可用 `SPARK_HEALTH_URL` 完全覆盖。
+
+## 在线更新
+
+顶栏版本徽标显示当前应用版本和 Git 提交，点击后可检查并更新到配置的 GitHub 仓库。
+
+```text
+SPARK_UPDATE_ENABLED=1
+SPARK_UPDATE_REPO_URL=https://github.com/summmer121/spark-grid.git
+SPARK_UPDATE_BRANCH=main
+SPARK_UPDATE_AUTO_RESTART=1
+SPARK_UPDATE_TIMEOUT=120
+SPARK_GIT_BIN=git
+```
+
+- 只接受公开的 GitHub HTTPS 仓库地址，不接受任意命令或带凭据 URL。
+- 工作区存在未提交的受版本控制修改时拒绝更新，避免覆盖本地改动。
+- 更新前会把当前提交保存到 `refs/spark-grid-update/previous`，用于人工回滚。
+- 仅静态文件、测试或文档变化时不需要重启；Python/后端变化后服务由 systemd 自动拉起。
+- SQLite 数据库、SSH 凭据、`.env` 和 TLS 文件不参与 Git 更新。
 
 ## SSH 配置
 
@@ -308,6 +328,8 @@ node --check app/static/js/app.js
 
 | 日期 | 提交 | 新增 / 变更 |
 |:---|:---|:---|
+| 2026-12-02 | - | **版本与在线更新**：顶栏显示 `v0.2.0` 和应用提交；新增 GitHub 检查更新、快进更新、更新状态展示、后端变化自动重启及旧提交回滚引用。 |
+| 2026-12-01 | - | **网络吞吐趋势**：总览网络卡片内嵌固定尺寸迷你曲线，点击打开历史详情；支持切换时间范围、悬停读数、点击锁定采样点，并查看各节点 RX / TX 明细。 |
 | 2026-11-27 | `c1ddd5d` | **HTTP 登录支持**：补充 HTTP / HTTPS 两种 `SPARK_COOKIE_SECURE` 配置说明，增加 HTTP 会话 Cookie 集成断言，并修复 Windows 下缺少 `pwd` 模块时的配置探测错误 |
 | 2026-11-26 | `6886eed` | **会话测试容错**：自动探测可用的模型服务端口；容器 Key 读取失败时仍正常展示只读 API Key 页面，并支持在会话测试中使用仅保存在页面内存的临时 Key |
 | 2026-11-24 | `c55c946` | 文档：补充 API Key 管理到更新记录 |

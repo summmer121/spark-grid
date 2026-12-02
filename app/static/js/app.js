@@ -5,6 +5,14 @@
     user: null,
     csrf: null,
     version: "",
+    commit: "",
+    commitShort: "",
+    updateEnabled: false,
+    updateInfo: null,
+    updateCheckBusy: false,
+    updateApplyBusy: false,
+    updatePollTimer: null,
+    updateReloadScheduled: false,
     setupRequired: false,
     authMode: "login",
     dashboard: null,
@@ -57,6 +65,11 @@
     clusterHistory: null,
     clusterHistoryLoading: false,
     clusterHistoryLoadedAt: 0,
+    networkHistoryRange: 30,
+    networkHistoryData: null,
+    networkHistoryLoading: false,
+    networkHistorySelectedTs: null,
+    networkHistoryRequestId: 0,
     confirmAction: null,
     pollBusy: false,
     pollTimer: null,
@@ -548,6 +561,7 @@
     $("#appShell").hidden = false;
     $("#userName").textContent = state.user?.username || "admin";
     $("#userInitial").textContent = (state.user?.username || "A").slice(0, 1).toUpperCase();
+    updateVersionChrome();
     refreshIcons();
     navigate(state.view || "overview", false);
   }
@@ -557,6 +571,9 @@
     try {
       const bootstrap = await api("/api/bootstrap");
       state.version = String(bootstrap.version || "");
+      state.commit = String(bootstrap.commit || "");
+      state.commitShort = String(bootstrap.commit_short || "");
+      state.updateEnabled = Boolean(bootstrap.update_enabled);
       state.setupRequired = bootstrap.setup_required;
       if (bootstrap.setup_required) {
         showAuth("setup");
@@ -684,6 +701,7 @@
   }
 
   function updateChrome() {
+    updateVersionChrome();
     const summary = state.dashboard?.summary;
     if (!summary) return;
     $("#sideOnline").textContent = `${summary.online} / ${summary.total}`;
@@ -946,10 +964,16 @@
   }
 
   function summaryCard(key, label, iconName, value, unit, percent, tone = "", detail = "") {
+    const networkCard = key === "network";
     return `
-      <article class="summary-card ${tone === "primary" ? "primary" : ""}" data-summary-key="${key}">
+      <article class="summary-card ${tone === "primary" ? "primary" : ""} ${networkCard ? "network-summary-card" : ""}" data-summary-key="${key}">
         <div class="summary-label">${icon(iconName)}<span>${escapeHtml(label)}</span></div>
         <div class="summary-value"><strong data-summary-value>${escapeHtml(value)}</strong><span data-summary-unit>${escapeHtml(unit)}</span></div>
+        ${networkCard ? `
+          <button class="network-spark-button" type="button" data-action="open-network-history" title="查看网络吞吐历史与具体数据" aria-label="查看网络吞吐历史与具体数据">
+            <canvas data-network-summary-chart aria-hidden="true"></canvas>
+          </button>
+        ` : ""}
         <div class="summary-meter"><i data-summary-meter class="${tone && tone !== "primary" ? tone : ""}" style="width:${Math.max(0, Math.min(100, Number(percent) || 0))}%"></i></div>
         <div class="summary-detail" data-summary-detail ${detail ? "" : "hidden"}>${escapeHtml(detail)}</div>
       </article>
@@ -1410,6 +1434,327 @@
         renderChart();
       };
     });
+    drawNetworkSummaryChart();
+  }
+
+  function aggregateNetworkHistory(series, minutes = state.networkHistoryRange) {
+    if (!series || typeof series !== "object") return [];
+    const pointTarget = Math.max(1, Number(settingValue("ui_history_points", 120)) || 120);
+    const bucketSeconds = Math.max(
+      1,
+      Math.ceil((Math.max(1, Number(minutes) || 30) * 60) / pointTarget),
+    );
+    const nodes = new Map(
+      (state.dashboard?.nodes || []).map((node) => [
+        String(node.id),
+        { id: Number(node.id), name: node.name, host: node.host },
+      ]),
+    );
+    const buckets = new Map();
+    for (const [nodeId, history] of Object.entries(series)) {
+      if (!Array.isArray(history)) continue;
+      for (const item of history) {
+        const ts = Number(item?.ts);
+        if (!Number.isFinite(ts)) continue;
+        const bucketTs = Math.floor(ts / bucketSeconds) * bucketSeconds;
+        let bucket = buckets.get(bucketTs);
+        if (!bucket) {
+          bucket = { ts: bucketTs, nodes: new Map() };
+          buckets.set(bucketTs, bucket);
+        }
+        let nodeSample = bucket.nodes.get(String(nodeId));
+        if (!nodeSample) {
+          nodeSample = { rxSum: 0, txSum: 0, samples: 0 };
+          bucket.nodes.set(String(nodeId), nodeSample);
+        }
+        nodeSample.rxSum += Math.max(0, Number(item.rx_rate) || 0);
+        nodeSample.txSum += Math.max(0, Number(item.tx_rate) || 0);
+        nodeSample.samples += 1;
+      }
+    }
+    return Array.from(buckets.values())
+      .sort((left, right) => left.ts - right.ts)
+      .map((bucket) => {
+        const byNode = Array.from(bucket.nodes.entries())
+          .map(([nodeId, sample]) => {
+            const rx = sample.samples ? sample.rxSum / sample.samples : 0;
+            const tx = sample.samples ? sample.txSum / sample.samples : 0;
+            const meta = nodes.get(nodeId) || {
+              id: Number(nodeId),
+              name: `node-${nodeId}`,
+              host: "",
+            };
+            return { ...meta, rx, tx, total: rx + tx };
+          })
+          .sort((left, right) => right.total - left.total || left.id - right.id);
+        const rx = byNode.reduce((total, node) => total + node.rx, 0);
+        const tx = byNode.reduce((total, node) => total + node.tx, 0);
+        return {
+          ts: bucket.ts,
+          rx,
+          tx,
+          total: rx + tx,
+          byNode,
+        };
+      });
+  }
+
+  function networkPointForSelection(points) {
+    if (!points.length) return null;
+    if (state.networkHistorySelectedTs == null) return points.at(-1);
+    const selectedTs = Number(state.networkHistorySelectedTs);
+    if (!Number.isFinite(selectedTs)) return points.at(-1);
+    return points.reduce((nearest, point) =>
+      Math.abs(point.ts - selectedTs) < Math.abs(nearest.ts - selectedTs)
+        ? point
+        : nearest,
+    );
+  }
+
+  function networkHistoryNodeRows(point) {
+    if (!point?.byNode?.length) {
+      return '<div class="network-node-empty">当前采样点没有节点明细</div>';
+    }
+    return point.byNode
+      .map(
+        (node) => `
+          <div class="network-node-row">
+            <div><strong>${escapeHtml(node.name)}</strong><span>${escapeHtml(node.host || "—")}</span></div>
+            <span>RX ${formatThroughput(node.rx)}</span>
+            <span>TX ${formatThroughput(node.tx)}</span>
+            <strong>${formatThroughput(node.total)}</strong>
+          </div>
+        `,
+      )
+      .join("");
+  }
+
+  function networkHistorySelectionHtml(points) {
+    const point = networkPointForSelection(points);
+    if (!point) {
+      return `
+        <div class="network-selection-empty">
+          ${icon("chart-no-axes-combined")}
+          <span>当前时间范围内没有网络历史数据</span>
+        </div>
+      `;
+    }
+    return `
+      <div class="network-selection-head">
+        <div>
+          <span>选中时刻</span>
+          <strong>${escapeHtml(formatDateTime(point.ts))}</strong>
+        </div>
+        <div class="network-selection-values">
+          <span>总吞吐 <strong>${formatThroughput(point.total)}</strong></span>
+          <span>RX <strong>${formatThroughput(point.rx)}</strong></span>
+          <span>TX <strong>${formatThroughput(point.tx)}</strong></span>
+        </div>
+      </div>
+      <div class="network-node-table">
+        <div class="network-node-head"><span>节点</span><span>RX</span><span>TX</span><span>合计</span></div>
+        ${networkHistoryNodeRows(point)}
+      </div>
+    `;
+  }
+
+  function networkHistoryModalHtml() {
+    const loading = state.networkHistoryLoading;
+    const points = aggregateNetworkHistory(
+      state.networkHistoryData,
+      state.networkHistoryRange,
+    );
+    const latest = points.at(-1);
+    const peak = points.length
+      ? Math.max(...points.map((point) => point.total))
+      : null;
+    const average = points.length
+      ? points.reduce((total, point) => total + point.total, 0) / points.length
+      : null;
+    const ranges = configuredHistoryRanges();
+    return `
+      <div class="modal wide network-history-modal">
+        <div class="modal-head">
+          <div>
+            <h3>网络吞吐趋势</h3>
+            <span class="network-history-subtitle">集群 RX + TX · ${escapeHtml(formatHistoryRange(state.networkHistoryRange))}</span>
+          </div>
+          <button class="icon-button subtle" data-action="close-modal" title="关闭" aria-label="关闭">${icon("x")}</button>
+        </div>
+        <div class="modal-body">
+          <div class="network-history-toolbar">
+            <div class="history-range-group network-history-ranges" aria-label="网络历史时间范围">
+              ${ranges.map((minutes) => `
+                <button class="${Number(state.networkHistoryRange) === Number(minutes) ? "active" : ""}" data-action="network-history-range" data-minutes="${minutes}">
+                  ${Number(minutes) < 60 ? `${minutes} 分钟` : formatHistoryRange(minutes)}
+                </button>
+              `).join("")}
+            </div>
+            <div class="network-history-legend">
+              <span class="total">总吞吐</span>
+              <span class="rx">RX</span>
+              <span class="tx">TX</span>
+            </div>
+          </div>
+          <div class="network-history-stats">
+            <div><span>当前</span><strong>${latest ? formatThroughput(latest.total) : "—"}</strong></div>
+            <div><span>峰值</span><strong>${Number.isFinite(peak) ? formatThroughput(peak) : "—"}</strong></div>
+            <div><span>均值</span><strong>${Number.isFinite(average) ? formatThroughput(average) : "—"}</strong></div>
+            <div><span>采样点</span><strong>${loading ? "读取中" : formatNumber(points.length, 0)}</strong></div>
+          </div>
+          <div class="network-history-chart-wrap">
+            <canvas class="network-history-chart" data-network-detail-chart aria-label="网络吞吐历史趋势"></canvas>
+            <div class="network-history-tooltip" data-network-detail-tooltip hidden></div>
+            ${!loading && !points.length ? '<div class="chart-empty">当前时间范围内没有历史数据</div>' : ""}
+          </div>
+          <div id="networkHistorySelection" class="network-history-selection">
+            ${loading ? '<div class="network-selection-loading">正在读取历史数据</div>' : networkHistorySelectionHtml(points)}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderNetworkHistoryModal() {
+    openModal(networkHistoryModalHtml());
+    requestAnimationFrame(drawNetworkDetailChart);
+  }
+
+  function drawNetworkSummaryChart() {
+    const canvas = $("canvas[data-network-summary-chart]");
+    if (!canvas) return;
+    const points = aggregateNetworkHistory(state.clusterHistory, state.historyRange);
+    const values = points.map((point) => point.total);
+    if (!values.length) {
+      const summary = state.dashboard?.summary;
+      values.push((Number(summary?.rx_rate) || 0) + (Number(summary?.tx_rate) || 0));
+    }
+    if (values.length === 1) values.unshift(values[0]);
+    drawSeriesCanvas(canvas, [{ values, color: "#55d4ee", fill: true, width: 1.4 }], {
+      grid: false,
+      padding: 3,
+      max: Math.max(1, ...values) * 1.08,
+    });
+  }
+
+  function updateVersionChrome() {
+    const version = `v${state.version || "—"}`;
+    const side = $("#appVersionSide");
+    const top = $("#appVersionTop");
+    const button = $("#appVersionButton");
+    if (side) side.textContent = `集群监控中心 · ${version}`;
+    if (top) top.textContent = version;
+    if (button) {
+      button.classList.toggle("update-ready", Boolean(state.updateInfo?.update_available));
+      button.title = state.commitShort
+        ? `${version} · ${state.commitShort} · 版本与在线更新`
+        : "版本与在线更新";
+    }
+  }
+
+  function drawNetworkDetailChart() {
+    const canvas = $("canvas[data-network-detail-chart]");
+    if (!canvas) return;
+    const points = aggregateNetworkHistory(
+      state.networkHistoryData,
+      state.networkHistoryRange,
+    );
+    const selected = networkPointForSelection(points);
+    const selectedIndex = selected
+      ? points.findIndex((point) => point.ts === selected.ts)
+      : null;
+    const max = Math.max(1, ...points.map((point) => point.total)) * 1.12;
+    const render = (markerIndex = selectedIndex) => {
+      drawSeriesCanvas(
+        canvas,
+        [
+          {
+            values: points.map((point) => point.total),
+            color: "#55d4ee",
+            fill: true,
+            width: 2,
+          },
+          {
+            values: points.map((point) => point.rx),
+            color: "#45d17a",
+            width: 1.2,
+          },
+          {
+            values: points.map((point) => point.tx),
+            color: "#f1b94c",
+            width: 1.2,
+          },
+        ],
+        { grid: true, padding: 15, max, markerIndex },
+      );
+    };
+    render();
+    const tooltip = $("[data-network-detail-tooltip]");
+    if (!points.length || !tooltip) return;
+    canvas.onpointermove = (event) => {
+      const bounds = canvas.getBoundingClientRect();
+      const ratio = Math.max(
+        0,
+        Math.min(1, (event.clientX - bounds.left) / bounds.width),
+      );
+      const index = Math.round(ratio * (points.length - 1));
+      const point = points[index];
+      render(index);
+      tooltip.innerHTML = `
+        <strong>${escapeHtml(formatDateTime(point.ts))}</strong>
+        <span>总吞吐 ${formatThroughput(point.total)}</span>
+        <span>RX ${formatThroughput(point.rx)}</span>
+        <span>TX ${formatThroughput(point.tx)}</span>
+      `;
+      tooltip.style.left = `${Math.min(bounds.width - 168, Math.max(8, event.clientX - bounds.left + 12))}px`;
+      tooltip.style.top = `${Math.max(8, event.clientY - bounds.top - 70)}px`;
+      tooltip.hidden = false;
+    };
+    canvas.onpointerleave = () => {
+      tooltip.hidden = true;
+      render();
+    };
+    canvas.onclick = (event) => {
+      const bounds = canvas.getBoundingClientRect();
+      const ratio = Math.max(
+        0,
+        Math.min(1, (event.clientX - bounds.left) / bounds.width),
+      );
+      const index = Math.round(ratio * (points.length - 1));
+      state.networkHistorySelectedTs = points[index].ts;
+      const selection = $("#networkHistorySelection");
+      if (selection) {
+        selection.innerHTML = networkHistorySelectionHtml(points);
+        refreshIcons(selection);
+      }
+      render(index);
+    };
+  }
+
+  async function loadNetworkHistory(minutes) {
+    const selected = Number(minutes) || Number(settingValue("ui_history_minutes", 30));
+    const requestId = ++state.networkHistoryRequestId;
+    state.networkHistoryRange = selected;
+    state.networkHistoryData = null;
+    state.networkHistorySelectedTs = null;
+    state.networkHistoryLoading = true;
+    renderNetworkHistoryModal();
+    try {
+      const payload = await api(`/api/history/cluster?minutes=${selected}`);
+      if (requestId === state.networkHistoryRequestId) {
+        state.networkHistoryData = payload.series || {};
+      }
+    } catch (error) {
+      if (requestId === state.networkHistoryRequestId) {
+        state.networkHistoryData = {};
+        showToast(error.message, "error");
+      }
+    } finally {
+      if (requestId === state.networkHistoryRequestId) {
+        state.networkHistoryLoading = false;
+        if ($(".network-history-modal")) renderNetworkHistoryModal();
+      }
+    }
   }
 
   let responsiveFrame = 0;
@@ -1418,6 +1763,7 @@
     responsiveFrame = requestAnimationFrame(() => {
       drawAllMiniCharts();
       drawModelThroughputCharts();
+      drawNetworkDetailChart();
       if (state.drawerNodeId) {
         const node = findNode(state.drawerNodeId);
         if (node) {
@@ -3780,6 +4126,229 @@
     `;
   }
 
+  function updateStatusMeta(info) {
+    const task = info?.task || {};
+    if (!info?.enabled) {
+      return { label: "不可用", tone: "error", detail: info?.blocked_reason || "在线更新未启用" };
+    }
+    if (task.status === "running") {
+      return { label: "更新中", tone: "active", detail: task.phase || "正在执行更新" };
+    }
+    if (task.status === "restarting") {
+      return { label: "等待重启", tone: "active", detail: "服务将在数秒内自动重启" };
+    }
+    if (task.status === "failed") {
+      return { label: "更新失败", tone: "error", detail: task.message || "请查看错误信息" };
+    }
+    if (info.update_available) {
+      return {
+        label: info.fast_forward ? "发现新版本" : "提交已分叉",
+        tone: info.fast_forward ? "ready" : "error",
+        detail: info.fast_forward ? "可快进到 GitHub 最新提交" : "无法自动快进更新",
+      };
+    }
+    if (info.last_checked_at && info.remote_commit) {
+      return { label: "已是最新", tone: "ok", detail: "当前提交与 GitHub 一致" };
+    }
+    return { label: "待检查", tone: "idle", detail: "尚未检查 GitHub 最新提交" };
+  }
+
+  function updateModalHtml() {
+    const info = state.updateInfo;
+    if (!info) {
+      return `
+        <div class="modal update-modal">
+          <div class="modal-head"><h3>版本与在线更新</h3><button class="icon-button subtle" data-action="close-modal" title="关闭" aria-label="关闭">${icon("x")}</button></div>
+          <div class="modal-body"><div class="update-loading">${icon("loader-circle", "spin")}<span>正在读取版本信息</span></div></div>
+        </div>
+      `;
+    }
+    const task = info.task || {};
+    const status = updateStatusMeta(info);
+    const checking = state.updateCheckBusy;
+    const applying = state.updateApplyBusy || task.status === "running" || task.status === "restarting";
+    const repository = String(info.repo_url || "").replace("https://github.com/", "").replace(/\.git$/, "");
+    const changedFiles = Array.isArray(task.changed_files) ? task.changed_files : [];
+    const checkedAt = info.last_checked_at ? timeAgo(info.last_checked_at) : "尚未检查";
+    return `
+      <div class="modal update-modal">
+        <div class="modal-head">
+          <div>
+            <h3>版本与在线更新</h3>
+            <span class="update-subtitle">GitHub · ${escapeHtml(info.branch || "main")}</span>
+          </div>
+          <button class="icon-button subtle" data-action="close-modal" title="关闭" aria-label="关闭">${icon("x")}</button>
+        </div>
+        <div class="modal-body">
+          <section class="update-hero">
+            <div class="update-current-version">
+              <span>CURRENT VERSION</span>
+              <strong>v${escapeHtml(info.version || state.version || "—")}</strong>
+              <small>${escapeHtml(info.commit_short || state.commitShort || "—")}</small>
+            </div>
+            <div class="update-state ${escapeHtml(status.tone)}">
+              <span>${icon(status.tone === "error" ? "triangle-alert" : status.tone === "ready" ? "download" : "badge-check")}${escapeHtml(status.label)}</span>
+              <small>${escapeHtml(status.detail)}</small>
+            </div>
+          </section>
+          <section class="update-info-grid">
+            <div><span>当前提交</span><strong>${escapeHtml(info.commit_short || "—")}</strong></div>
+            <div><span>远端提交</span><strong>${escapeHtml(info.remote_commit_short || "—")}</strong></div>
+            <div><span>更新分支</span><strong>${escapeHtml(info.branch || "main")}</strong></div>
+            <div><span>最近检查</span><strong>${escapeHtml(checkedAt)}</strong></div>
+          </section>
+          <a class="update-repository" href="${escapeHtml(info.repo_url || "#")}" target="_blank" rel="noopener noreferrer">
+            ${icon("github")}
+            <span><small>GitHub Repository</small><strong>${escapeHtml(repository || "未配置")}</strong></span>
+            ${icon("external-link")}
+          </a>
+          ${info.blocked_reason ? `<div class="update-blocked">${icon("shield-alert")}<span>${escapeHtml(info.blocked_reason)}</span></div>` : ""}
+          ${info.check_error ? `<div class="update-blocked error">${icon("circle-x")}<span>${escapeHtml(info.check_error)}</span></div>` : ""}
+          ${task.status && task.status !== "idle" && task.phase ? `
+            <div class="update-task ${escapeHtml(task.status || "idle")}">
+              <div class="update-task-head">
+                <span>${escapeHtml(task.phase)}</span>
+                ${task.status === "running" || task.status === "restarting" ? icon("loader-circle", "spin") : ""}
+              </div>
+              <p>${escapeHtml(task.message || "等待操作")}</p>
+              ${changedFiles.length ? `
+                <div class="update-changed-files">
+                  <span>${changedFiles.length} 个文件发生变化</span>
+                  <code>${changedFiles.slice(0, 8).map((file) => escapeHtml(file)).join("<br>")}${changedFiles.length > 8 ? "<br>…" : ""}</code>
+                </div>
+              ` : ""}
+            </div>
+          ` : ""}
+        </div>
+        <div class="modal-foot update-modal-foot">
+          <span class="update-foot-note">更新前会记录当前 Git 提交，数据库和 TLS 文件不会改动。</span>
+          <button class="button secondary" data-action="update-check" ${!info.enabled || checking || applying ? "disabled" : ""}>${icon("refresh-cw", checking ? "spin" : "")}<span>${checking ? "检查中" : "检查更新"}</span></button>
+          <button class="primary-button" data-action="update-apply" ${!info.can_update || checking || applying ? "disabled" : ""}>${icon(applying ? "loader-circle" : "download", applying ? "spin" : "")}<span>${applying ? "更新中" : "立即更新"}</span></button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderUpdateModal() {
+    const existing = $(".update-modal");
+    if (!existing) {
+      openModal(updateModalHtml());
+      return;
+    }
+    existing.outerHTML = updateModalHtml();
+    refreshIcons($("#modalRoot"));
+  }
+
+  async function loadUpdateInfo(silent = false) {
+    try {
+      state.updateInfo = await api("/api/update");
+      state.updateEnabled = Boolean(state.updateInfo.enabled);
+      updateVersionChrome();
+      if ($(".update-modal")) renderUpdateModal();
+      return state.updateInfo;
+    } catch (error) {
+      if (!silent && error.status !== 401) showToast(error.message, "error");
+      return null;
+    }
+  }
+
+  async function openUpdateModal() {
+    state.updateInfo = null;
+    state.updateReloadScheduled = false;
+    openModal(updateModalHtml());
+    const info = await loadUpdateInfo();
+    if (info?.task?.status === "running" || info?.task?.status === "restarting") {
+      startUpdatePolling();
+    }
+  }
+
+  async function checkForUpdate() {
+    if (state.updateCheckBusy) return;
+    state.updateCheckBusy = true;
+    renderUpdateModal();
+    try {
+      state.updateInfo = await api("/api/update/check", {
+        method: "POST",
+        body: {},
+      });
+      updateVersionChrome();
+      renderUpdateModal();
+      showToast(
+        state.updateInfo.update_available ? "发现可更新的 GitHub 提交" : "当前已经是最新版本",
+        "success",
+      );
+    } catch (error) {
+      showToast(error.message, "error");
+      await loadUpdateInfo(true);
+    } finally {
+      state.updateCheckBusy = false;
+      if ($(".update-modal")) renderUpdateModal();
+    }
+  }
+
+  function askOnlineUpdate() {
+    const info = state.updateInfo;
+    if (!info?.can_update) return;
+    confirmDialog(
+      "在线更新 Spark Grid",
+      `将从 GitHub 更新到 ${info.remote_commit_short || "最新提交"}。更新期间界面可能短暂断线，后端代码变化后服务会自动重启；数据库不会改动。`,
+      "确认更新",
+      startOnlineUpdate,
+    );
+  }
+
+  async function startOnlineUpdate() {
+    if (state.updateApplyBusy) return;
+    state.updateApplyBusy = true;
+    try {
+      state.updateInfo = await api("/api/update/apply", {
+        method: "POST",
+        body: {},
+      });
+      openModal(updateModalHtml());
+      startUpdatePolling();
+      showToast("在线更新任务已启动", "success");
+    } catch (error) {
+      showToast(error.message, "error");
+      await loadUpdateInfo(true);
+    } finally {
+      state.updateApplyBusy = false;
+      if ($(".update-modal")) renderUpdateModal();
+    }
+  }
+
+  function stopUpdatePolling() {
+    if (state.updatePollTimer !== null) {
+      window.clearInterval(state.updatePollTimer);
+      state.updatePollTimer = null;
+    }
+  }
+
+  function startUpdatePolling() {
+    if (state.updatePollTimer !== null) return;
+    state.updatePollTimer = window.setInterval(async () => {
+      if (!$(".update-modal")) {
+        stopUpdatePolling();
+        return;
+      }
+      const info = await loadUpdateInfo(true);
+      const task = info?.task || {};
+      if (task.status === "restarting" && !state.updateReloadScheduled) {
+        state.updateReloadScheduled = true;
+        window.setTimeout(() => window.location.reload(), 6500);
+      } else if (["succeeded", "up_to_date", "failed"].includes(task.status)) {
+        stopUpdatePolling();
+        if (task.status !== "failed") {
+          showToast(task.message || "在线更新完成", "success");
+          if (!state.updateReloadScheduled) {
+            state.updateReloadScheduled = true;
+            window.setTimeout(() => window.location.reload(), 1400);
+          }
+        }
+      }
+    }, 1200);
+  }
+
   function openModal(html) {
     $("#modalRoot").innerHTML = `<div class="modal-backdrop" data-action="modal-backdrop"><div role="dialog" aria-modal="true">${html}</div></div>`;
     refreshIcons($("#modalRoot"));
@@ -3789,6 +4358,7 @@
 
   function closeModal() {
     state.confirmAction = null;
+    stopUpdatePolling();
     $("#modalRoot").innerHTML = "";
   }
 
@@ -4086,6 +4656,18 @@
           }
         } else if (action === "open-bulk-add") {
           openBulkAddModal();
+        } else if (action === "open-update") {
+          await openUpdateModal();
+        } else if (action === "update-check") {
+          await checkForUpdate();
+        } else if (action === "update-apply") {
+          askOnlineUpdate();
+        } else if (action === "open-network-history") {
+          await loadNetworkHistory(
+            Number(settingValue("ui_history_minutes", state.historyRange)),
+          );
+        } else if (action === "network-history-range") {
+          await loadNetworkHistory(Number(actionElement.dataset.minutes));
         } else if (action === "scan-network" || action === "scan-network-inline") {
           await openScanModal();
         } else if (action === "refresh-discovery") {
@@ -4399,6 +4981,8 @@
     state.modelLogsUpdatedAt = 0;
     state.clusterHistory = null;
     state.clusterHistoryLoadedAt = 0;
+    state.networkHistoryData = null;
+    state.networkHistorySelectedTs = null;
     state.selectedNodes.clear();
     showAuth("login");
   }

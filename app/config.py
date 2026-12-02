@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import getpass
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
@@ -96,6 +98,40 @@ def _ssh_host_key_policy() -> str:
     return normalized if normalized in SSH_HOST_KEY_POLICIES else "accept-new"
 
 
+def _github_repo_url() -> str:
+    default = "https://github.com/summmer121/spark-grid.git"
+    value = os.getenv("SPARK_UPDATE_REPO_URL", default).strip()
+    parsed = urlparse(value)
+    path_ok = bool(
+        re.fullmatch(
+            r"/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?",
+            parsed.path,
+        )
+    )
+    if (
+        parsed.scheme == "https"
+        and parsed.hostname == "github.com"
+        and not parsed.username
+        and not parsed.password
+        and not parsed.port
+        and not parsed.query
+        and not parsed.fragment
+        and path_ok
+    ):
+        return value
+    return default
+
+
+def _git_branch() -> str:
+    value = os.getenv("SPARK_UPDATE_BRANCH", "main").strip() or "main"
+    if (
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", value)
+        or ".." in value
+    ):
+        return "main"
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     root_dir: Path
@@ -120,6 +156,12 @@ class Settings:
     ssh_control_persist: int = 90
     database_path: Path | None = None
     database_timeout_seconds: float = 15
+    update_enabled: bool = True
+    update_repo_url: str = "https://github.com/summmer121/spark-grid.git"
+    update_branch: str = "main"
+    update_auto_restart: bool = True
+    update_timeout_seconds: float = 120
+    git_bin: str = "git"
 
 
 def load_settings() -> Settings:
@@ -190,6 +232,14 @@ def load_settings() -> Settings:
             0.1,
             min(300.0, _env_float("SPARK_DATABASE_TIMEOUT", 15)),
         ),
+        update_enabled=_env_bool("SPARK_UPDATE_ENABLED", True),
+        update_repo_url=_github_repo_url(),
+        update_branch=_git_branch(),
+        update_auto_restart=_env_bool("SPARK_UPDATE_AUTO_RESTART", True),
+        update_timeout_seconds=max(
+            10.0, min(600.0, _env_float("SPARK_UPDATE_TIMEOUT", 120))
+        ),
+        git_bin=os.getenv("SPARK_GIT_BIN", "git").strip() or "git",
     )
 
 
