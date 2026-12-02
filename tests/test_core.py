@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -84,6 +85,34 @@ class UpdateTests(unittest.TestCase):
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_cluster_network_history_uses_bucket_maximum(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(Path(directory) / "test.db")
+            first = db.add_node(host="192.0.2.11", name="spark1")
+            second = db.add_node(host="192.0.2.12", name="spark2")
+            now = int(time.time())
+            rows = [
+                (first["id"], now - 300, 1_000_000_000, 1_000_000_000),
+                (second["id"], now - 300, 500_000_000, 500_000_000),
+                (first["id"], now - 200, 2_000_000_000, 2_000_000_000),
+                (second["id"], now - 200, 1_500_000_000, 1_500_000_000),
+            ]
+            with db.connect() as connection:
+                connection.executemany(
+                    """
+                    INSERT INTO metrics_history(
+                        node_id, ts, cpu, memory, gpu, temperature, rx_rate, tx_rate
+                    ) VALUES (?, ?, 0, 0, 0, 0, ?, ?)
+                    """,
+                    rows,
+                )
+            history = db.load_cluster_network_history(30, max_points=1)
+            self.assertEqual(len(history), 1)
+            self.assertEqual(history[0]["sample_ts"], now - 200)
+            self.assertEqual(history[0]["total"], 7_000_000_000)
+            self.assertEqual(len(history[0]["byNode"]), 2)
+            self.assertEqual(history[0]["byNode"][0]["total"], 4_000_000_000)
+
     def test_new_database_does_not_assume_a_spark_ssh_user(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             db = Database(Path(directory) / "test.db")
@@ -1037,6 +1066,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.assertEqual(cluster_history["minutes"], 30)
         self.assertEqual(cluster_history["series"][str(node_id)], [])
         self.assertIsNone(cluster_history["network_peak"])
+        self.assertEqual(cluster_history["network_series"], [])
 
         status, _ = self.request("/api/logout", "POST", {})
         self.assertEqual(status, 200)
@@ -1050,7 +1080,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.2.2")
+        self.assertEqual(info["version"], "0.2.3")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)

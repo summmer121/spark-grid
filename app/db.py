@@ -706,6 +706,91 @@ class Database:
         ]
         return result
 
+    def load_cluster_network_history(
+        self, minutes: int, max_points: int = 300
+    ) -> list[dict[str, Any]]:
+        bucket_seconds = max(1, (minutes * 60 + max_points - 1) // max_points)
+        since = _now() - minutes * 60
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                WITH samples AS (
+                    SELECT
+                        ts,
+                        COUNT(*) AS node_count,
+                        SUM(COALESCE(rx_rate, 0)) AS rx_rate,
+                        SUM(COALESCE(tx_rate, 0)) AS tx_rate,
+                        SUM(COALESCE(rx_rate, 0) + COALESCE(tx_rate, 0)) AS total
+                    FROM metrics_history
+                    WHERE ts >= ?
+                    GROUP BY ts
+                ),
+                ranked AS (
+                    SELECT
+                        *,
+                        CAST(ts / ? AS INTEGER) AS bucket_index,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY CAST(ts / ? AS INTEGER)
+                            ORDER BY total DESC, ts DESC
+                        ) AS rank_in_bucket
+                    FROM samples
+                )
+                SELECT
+                    bucket_index * ? AS bucket_ts,
+                    ts AS sample_ts,
+                    node_count,
+                    rx_rate,
+                    tx_rate,
+                    total
+                FROM ranked
+                WHERE rank_in_bucket = 1
+                ORDER BY bucket_ts
+                LIMIT ?
+                """,
+                (since, bucket_seconds, bucket_seconds, bucket_seconds, max_points),
+            ).fetchall()
+            if not rows:
+                return []
+            sample_timestamps = [int(row["sample_ts"]) for row in rows]
+            placeholders = ",".join("?" for _ in sample_timestamps)
+            node_rows = connection.execute(
+                f"""
+                SELECT
+                    m.ts AS sample_ts,
+                    m.node_id AS id,
+                    n.name,
+                    n.host,
+                    m.rx_rate AS rx,
+                    m.tx_rate AS tx,
+                    COALESCE(m.rx_rate, 0) + COALESCE(m.tx_rate, 0) AS total
+                FROM metrics_history m
+                JOIN nodes n ON n.id = m.node_id
+                WHERE m.ts IN ({placeholders})
+                ORDER BY m.ts, total DESC, m.node_id
+                """,
+                sample_timestamps,
+            ).fetchall()
+        nodes_by_timestamp: dict[int, list[dict[str, Any]]] = {}
+        for node in node_rows:
+            item = {
+                key: round(value, 1) if isinstance(value, float) else value
+                for key, value in dict(node).items()
+                if key != "sample_ts"
+            }
+            nodes_by_timestamp.setdefault(int(node["sample_ts"]), []).append(item)
+        return [
+            {
+                "ts": int(row["bucket_ts"]),
+                "sample_ts": int(row["sample_ts"]),
+                "node_count": int(row["node_count"]),
+                "rx": round(float(row["rx_rate"] or 0), 1),
+                "tx": round(float(row["tx_rate"] or 0), 1),
+                "total": round(float(row["total"] or 0), 1),
+                "byNode": nodes_by_timestamp.get(int(row["sample_ts"]), []),
+            }
+            for row in rows
+        ]
+
     def prune_history(self, retention_hours: int) -> int:
         cutoff = _now() - retention_hours * 3600
         with self.connect() as connection:

@@ -63,10 +63,12 @@
     historyData: null,
     historyLoading: false,
     clusterHistory: null,
+    clusterNetworkSeries: null,
     clusterHistoryLoading: false,
     clusterHistoryLoadedAt: 0,
     networkHistoryRange: 30,
     networkHistoryData: null,
+    networkHistorySeries: null,
     networkHistoryPeak: null,
     networkHistoryLoading: false,
     networkHistorySelectedTs: null,
@@ -693,6 +695,9 @@
     try {
       const payload = await api(`/api/history/cluster?minutes=${minutes}`);
       state.clusterHistory = payload.series || {};
+      state.clusterNetworkSeries = Array.isArray(payload.network_series)
+        ? payload.network_series
+        : null;
       state.clusterHistoryLoadedAt = Date.now();
       if (state.view === "overview") requestAnimationFrame(drawAllMiniCharts);
     } catch (error) {
@@ -1501,16 +1506,27 @@
       });
   }
 
+  function networkPointTime(point) {
+    return Number(point?.sample_ts) || Number(point?.ts) || 0;
+  }
+
   function networkPointForSelection(points) {
     if (!points.length) return null;
     if (state.networkHistorySelectedTs == null) return points.at(-1);
     const selectedTs = Number(state.networkHistorySelectedTs);
     if (!Number.isFinite(selectedTs)) return points.at(-1);
     return points.reduce((nearest, point) =>
-      Math.abs(point.ts - selectedTs) < Math.abs(nearest.ts - selectedTs)
+      Math.abs(networkPointTime(point) - selectedTs) <
+      Math.abs(networkPointTime(nearest) - selectedTs)
         ? point
         : nearest,
     );
+  }
+
+  function currentNetworkHistoryPoints() {
+    return Array.isArray(state.networkHistorySeries)
+      ? state.networkHistorySeries
+      : aggregateNetworkHistory(state.networkHistoryData, state.networkHistoryRange);
   }
 
   function networkPeakPoint() {
@@ -1560,7 +1576,7 @@
       <div class="network-selection-head">
         <div>
           <span>${state.networkHistoryPeakSelected ? "最高峰值时刻" : "选中时刻"}</span>
-          <strong>${escapeHtml(formatDateTime(point.ts))}</strong>
+          <strong>${escapeHtml(formatDateTime(networkPointTime(point)))}</strong>
         </div>
         ${state.networkHistoryPeakSelected ? `<span class="network-selection-badge">${icon("zap")} 原始采样峰值</span>` : ""}
         <div class="network-selection-values">
@@ -1578,10 +1594,7 @@
 
   function networkHistoryModalHtml() {
     const loading = state.networkHistoryLoading;
-    const points = aggregateNetworkHistory(
-      state.networkHistoryData,
-      state.networkHistoryRange,
-    );
+    const points = currentNetworkHistoryPoints();
     const latest = points.at(-1);
     const rawPeak = state.networkHistoryPeak;
     const peak = Number.isFinite(Number(rawPeak?.total))
@@ -1620,7 +1633,7 @@
           <div class="network-history-stats">
             <div><span>当前</span><strong>${latest ? formatThroughput(latest.total) : "—"}</strong></div>
             <div><span>最高峰值</span><strong title="${rawPeak ? `发生时间 ${escapeHtml(formatDateTime(rawPeak.ts))}` : "聚合曲线最高点"}">${Number.isFinite(peak) ? formatThroughput(peak) : "—"}</strong></div>
-            <div><span>均值</span><strong>${Number.isFinite(average) ? formatThroughput(average) : "—"}</strong></div>
+            <div><span>桶峰均值</span><strong>${Number.isFinite(average) ? formatThroughput(average) : "—"}</strong></div>
             <div><span>采样点</span><strong>${loading ? "读取中" : formatNumber(points.length, 0)}</strong></div>
           </div>
           ${rawPeak ? `<button class="network-peak-meta" data-action="network-select-peak" title="查看最高峰值对应的节点数据">${icon("zap")}<span>原始采样最高值 · ${escapeHtml(formatDateTime(rawPeak.ts))}</span><strong>定位峰值</strong></button>` : ""}
@@ -1645,7 +1658,9 @@
   function drawNetworkSummaryChart() {
     const canvas = $("canvas[data-network-summary-chart]");
     if (!canvas) return;
-    const points = aggregateNetworkHistory(state.clusterHistory, state.historyRange);
+    const points = Array.isArray(state.clusterNetworkSeries)
+      ? state.clusterNetworkSeries
+      : aggregateNetworkHistory(state.clusterHistory, state.historyRange);
     const values = points.map((point) => point.total);
     if (!values.length) {
       const summary = state.dashboard?.summary;
@@ -1676,6 +1691,14 @@
 
   function networkPeakCanvasX(points, peakPoint, width) {
     if (!points.length || !peakPoint) return null;
+    const exactIndex = points.findIndex(
+      (point) => Number(point.sample_ts) === Number(peakPoint.ts),
+    );
+    if (exactIndex >= 0) {
+      return points.length === 1
+        ? width / 2
+        : (exactIndex / (points.length - 1)) * width;
+    }
     const first = points[0].ts;
     const last = points[points.length - 1].ts;
     const span = Math.max(1, last - first);
@@ -1729,10 +1752,7 @@
   function drawNetworkDetailChart() {
     const canvas = $("canvas[data-network-detail-chart]");
     if (!canvas) return;
-    const points = aggregateNetworkHistory(
-      state.networkHistoryData,
-      state.networkHistoryRange,
-    );
+    const points = currentNetworkHistoryPoints();
     const selected = networkPointForSelection(points);
     const selectedIndex = selected
       ? points.findIndex((point) => point.ts === selected.ts)
@@ -1783,7 +1803,7 @@
       const point = points[index];
       render(index);
       tooltip.innerHTML = `
-        <strong>${escapeHtml(formatDateTime(nearPeak ? peakPoint.ts : point.ts))}</strong>
+        <strong>${escapeHtml(formatDateTime(nearPeak ? peakPoint.ts : networkPointTime(point)))}</strong>
         <span>${nearPeak ? "最高峰值" : "总吞吐"} ${formatThroughput(nearPeak ? peakPoint.total : point.total)}</span>
         <span>RX ${formatThroughput(nearPeak ? peakPoint.rx : point.rx)}</span>
         <span>TX ${formatThroughput(nearPeak ? peakPoint.tx : point.tx)}</span>
@@ -1805,7 +1825,7 @@
       const peakX = networkPeakCanvasX(points, peakPoint, bounds.width);
       const nearPeak = peakPoint && Math.abs(event.clientX - bounds.left - peakX) <= 14;
       const index = Math.round(ratio * (points.length - 1));
-      state.networkHistorySelectedTs = points[index].ts;
+      state.networkHistorySelectedTs = networkPointTime(points[index]);
       state.networkHistoryPeakSelected = Boolean(nearPeak);
       if (nearPeak) state.networkHistorySelectedTs = peakPoint.ts;
       const selection = $("#networkHistorySelection");
@@ -1822,10 +1842,7 @@
     if (!peakPoint) return;
     state.networkHistoryPeakSelected = true;
     state.networkHistorySelectedTs = peakPoint.ts;
-    const points = aggregateNetworkHistory(
-      state.networkHistoryData,
-      state.networkHistoryRange,
-    );
+    const points = currentNetworkHistoryPoints();
     const selection = $("#networkHistorySelection");
     if (selection) {
       selection.innerHTML = networkHistorySelectionHtml(points);
@@ -1839,6 +1856,7 @@
     const requestId = ++state.networkHistoryRequestId;
     state.networkHistoryRange = selected;
     state.networkHistoryData = null;
+    state.networkHistorySeries = null;
     state.networkHistoryPeak = null;
     state.networkHistorySelectedTs = null;
     state.networkHistoryPeakSelected = false;
@@ -1848,11 +1866,15 @@
       const payload = await api(`/api/history/cluster?minutes=${selected}`);
       if (requestId === state.networkHistoryRequestId) {
         state.networkHistoryData = payload.series || {};
+        state.networkHistorySeries = Array.isArray(payload.network_series)
+          ? payload.network_series
+          : null;
         state.networkHistoryPeak = payload.network_peak || null;
       }
     } catch (error) {
       if (requestId === state.networkHistoryRequestId) {
         state.networkHistoryData = {};
+        state.networkHistorySeries = null;
         state.networkHistoryPeak = null;
         showToast(error.message, "error");
       }
@@ -5089,8 +5111,10 @@
     state.modelLogs = [];
     state.modelLogsUpdatedAt = 0;
     state.clusterHistory = null;
+    state.clusterNetworkSeries = null;
     state.clusterHistoryLoadedAt = 0;
     state.networkHistoryData = null;
+    state.networkHistorySeries = null;
     state.networkHistorySelectedTs = null;
     state.selectedNodes.clear();
     showAuth("login");

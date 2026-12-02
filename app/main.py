@@ -616,6 +616,10 @@ class SparkGridHandler(BaseHTTPRequestHandler):
                             "minutes": minutes,
                             "series": series,
                             "network_peak": self.app.db.load_network_peak(minutes),
+                            "network_series": self.app.db.load_cluster_network_history(
+                                minutes,
+                                max_points=int(config.ui_history_points),
+                            ),
                         }
                     )
                 elif re.fullmatch(r"/api/nodes/\d+/history", parsed.path):
