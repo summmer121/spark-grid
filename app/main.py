@@ -611,7 +611,13 @@ class SparkGridHandler(BaseHTTPRequestHandler):
                         )
                         for node in self.app.db.list_nodes()
                     }
-                    self._json({"minutes": minutes, "series": series})
+                    self._json(
+                        {
+                            "minutes": minutes,
+                            "series": series,
+                            "network_peak": self.app.db.load_network_peak(minutes),
+                        }
+                    )
                 elif re.fullmatch(r"/api/nodes/\d+/history", parsed.path):
                     config = self.app.config.current()
                     match = re.fullmatch(r"/api/nodes/(\d+)/history", parsed.path)

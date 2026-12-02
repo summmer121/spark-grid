@@ -154,6 +154,10 @@ class DatabaseTests(unittest.TestCase):
             ranged = db.load_history_range(node["id"], 30)
             self.assertEqual(len(ranged), 1)
             self.assertEqual(ranged[0]["cpu"], 11.5)
+            peak = db.load_network_peak(30)
+            self.assertIsNotNone(peak)
+            self.assertEqual(peak["total"], 300.0)
+            self.assertEqual(peak["node_count"], 1)
 
     def test_model_throughput_history(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1029,6 +1033,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(cluster_history["minutes"], 30)
         self.assertEqual(cluster_history["series"][str(node_id)], [])
+        self.assertIsNone(cluster_history["network_peak"])
 
         status, _ = self.request("/api/logout", "POST", {})
         self.assertEqual(status, 200)
@@ -1042,7 +1047,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.2.0")
+        self.assertEqual(info["version"], "0.2.1")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)

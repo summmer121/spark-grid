@@ -67,6 +67,7 @@
     clusterHistoryLoadedAt: 0,
     networkHistoryRange: 30,
     networkHistoryData: null,
+    networkHistoryPeak: null,
     networkHistoryLoading: false,
     networkHistorySelectedTs: null,
     networkHistoryRequestId: 0,
@@ -1565,9 +1566,12 @@
       state.networkHistoryRange,
     );
     const latest = points.at(-1);
-    const peak = points.length
-      ? Math.max(...points.map((point) => point.total))
-      : null;
+    const rawPeak = state.networkHistoryPeak;
+    const peak = Number.isFinite(Number(rawPeak?.total))
+      ? Number(rawPeak.total)
+      : points.length
+        ? Math.max(...points.map((point) => point.total))
+        : null;
     const average = points.length
       ? points.reduce((total, point) => total + point.total, 0) / points.length
       : null;
@@ -1598,10 +1602,11 @@
           </div>
           <div class="network-history-stats">
             <div><span>当前</span><strong>${latest ? formatThroughput(latest.total) : "—"}</strong></div>
-            <div><span>峰值</span><strong>${Number.isFinite(peak) ? formatThroughput(peak) : "—"}</strong></div>
+            <div><span>最高峰值</span><strong title="${rawPeak ? `发生时间 ${escapeHtml(formatDateTime(rawPeak.ts))}` : "聚合曲线最高点"}">${Number.isFinite(peak) ? formatThroughput(peak) : "—"}</strong></div>
             <div><span>均值</span><strong>${Number.isFinite(average) ? formatThroughput(average) : "—"}</strong></div>
             <div><span>采样点</span><strong>${loading ? "读取中" : formatNumber(points.length, 0)}</strong></div>
           </div>
+          ${rawPeak ? `<div class="network-peak-meta">${icon("zap")}<span>原始采样最高值 · ${escapeHtml(formatDateTime(rawPeak.ts))}</span></div>` : ""}
           <div class="network-history-chart-wrap">
             <canvas class="network-history-chart" data-network-detail-chart aria-label="网络吞吐历史趋势"></canvas>
             <div class="network-history-tooltip" data-network-detail-tooltip hidden></div>
@@ -1736,6 +1741,7 @@
     const requestId = ++state.networkHistoryRequestId;
     state.networkHistoryRange = selected;
     state.networkHistoryData = null;
+    state.networkHistoryPeak = null;
     state.networkHistorySelectedTs = null;
     state.networkHistoryLoading = true;
     renderNetworkHistoryModal();
@@ -1743,10 +1749,12 @@
       const payload = await api(`/api/history/cluster?minutes=${selected}`);
       if (requestId === state.networkHistoryRequestId) {
         state.networkHistoryData = payload.series || {};
+        state.networkHistoryPeak = payload.network_peak || null;
       }
     } catch (error) {
       if (requestId === state.networkHistoryRequestId) {
         state.networkHistoryData = {};
+        state.networkHistoryPeak = null;
         showToast(error.message, "error");
       }
     } finally {

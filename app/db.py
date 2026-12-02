@@ -656,6 +656,32 @@ class Database:
             for row in rows
         ]
 
+    def load_network_peak(self, minutes: int) -> dict[str, Any] | None:
+        since = _now() - minutes * 60
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT
+                    ts,
+                    COUNT(*) AS node_count,
+                    SUM(COALESCE(rx_rate, 0)) AS rx_rate,
+                    SUM(COALESCE(tx_rate, 0)) AS tx_rate,
+                    SUM(COALESCE(rx_rate, 0) + COALESCE(tx_rate, 0)) AS total
+                FROM metrics_history
+                WHERE ts >= ?
+                GROUP BY ts
+                ORDER BY total DESC, ts DESC
+                LIMIT 1
+                """,
+                (since,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            key: round(value, 1) if isinstance(value, float) else value
+            for key, value in dict(row).items()
+        }
+
     def prune_history(self, retention_hours: int) -> int:
         cutoff = _now() - retention_hours * 3600
         with self.connect() as connection:
