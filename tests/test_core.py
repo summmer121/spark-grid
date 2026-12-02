@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import http.cookiejar
 import importlib.util
 import ipaddress
@@ -23,6 +24,7 @@ from app.db import Database
 from app.discovery import DiscoveryService, LocalIPv4Interface
 from app.main import SESSION_COOKIE, SparkGridApp, SparkGridServer, _parse_bulk_lines
 from app.model_chat import ChatError, ModelChat
+from app.model_aigc import AigcError, ModelAIGC
 from app.model_monitor import (
     ModelMonitor,
     _arg_value,
@@ -1080,7 +1082,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.2.3")
+        self.assertEqual(info["version"], "0.3.0")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)
@@ -1182,6 +1184,70 @@ class HttpIntegrationTests(unittest.TestCase):
         finally:
             connection.close()
         self.assertIsNone(stored)
+
+    def test_aigc_info_uses_custom_endpoint_and_key(self) -> None:
+        self.login()
+        endpoint = "http://192.0.2.60:9000/v1"
+        key = "custom-aigc-key"
+        with patch.object(
+            self.application.model_aigc,
+            "info",
+            return_value={
+                "available": True,
+                "endpoint": endpoint,
+                "models": ["Qwen-Image-2.1"],
+                "error": "",
+            },
+        ) as info:
+            status, payload = self.request(
+                "/api/model/aigc/info",
+                "POST",
+                {"endpoint": endpoint, "api_key": key},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["models"], ["Qwen-Image-2.1"])
+        info.assert_called_once_with(endpoint, api_key=key)
+
+    def test_aigc_generation_returns_images(self) -> None:
+        self.login()
+        image = {
+            "b64_json": "iVBORw0KGgo=",
+            "mime_type": "image/png",
+            "bytes": 8,
+            "revised_prompt": "",
+        }
+        with patch.object(
+            self.application.model_aigc,
+            "generate",
+            return_value={
+                "ok": True,
+                "endpoint": "http://192.0.2.60:9000/v1",
+                "model": "Qwen-Image-2.1",
+                "images": [image],
+                "metrics": {"count": 1, "size": "1024x1024", "total_ms": 1200},
+            },
+        ) as generate:
+            status, payload = self.request(
+                "/api/model/aigc",
+                "POST",
+                {
+                    "endpoint": "http://192.0.2.60:9000/v1",
+                    "api_key": "custom-aigc-key",
+                    "prompt": "a glass cluster",
+                    "size": "1024x1024",
+                    "n": 1,
+                },
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["images"], [image])
+        self.assertEqual(
+            generate.call_args.args[0]["prompt"], "a glass cluster"
+        )
+        for database_file in Path(self.temp.name).glob("spark-grid.db*"):
+            self.assertNotIn(
+                b"custom-aigc-key",
+                database_file.read_bytes(),
+            )
 
     def test_password_auth_for_scan_bulk_add_and_edit(self) -> None:
         self.login()
@@ -1384,6 +1450,74 @@ class HttpIntegrationTests(unittest.TestCase):
             audit, ensure_ascii=False
         )
         self.assertNotIn("ssh_password", serialized)
+
+
+class ModelAIGCValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.aigc = ModelAIGC()
+
+    def test_normalizes_custom_api_endpoint(self):
+        self.assertEqual(
+            self.aigc.normalize_endpoint("http://192.0.2.50:8000"),
+            "http://192.0.2.50:8000/v1",
+        )
+        self.assertEqual(
+            self.aigc.normalize_endpoint(
+                "https://images.example.test/v1/images/generations"
+            ),
+            "https://images.example.test/v1",
+        )
+        for value in (
+            "",
+            "ftp://images.example.test",
+            "http://user:pass@images.example.test/v1",
+        ):
+            with self.assertRaises(AigcError):
+                self.aigc.normalize_endpoint(value)
+
+    def test_generates_with_custom_url_and_key(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"test-image"
+        encoded = base64.b64encode(png).decode()
+
+        class FakeResponse:
+            def read(self, _limit):
+                return json.dumps(
+                    {"created": 1, "data": [{"b64_json": encoded}]}
+                ).encode()
+
+            def close(self):
+                return None
+
+        with patch(
+            "app.model_aigc.urllib.request.urlopen",
+            return_value=FakeResponse(),
+        ) as urlopen:
+            result = self.aigc.generate(
+                {
+                    "endpoint": "http://192.0.2.50:8000/v1",
+                    "prompt": "a glass server room",
+                    "size": "1024x1024",
+                    "n": 1,
+                },
+                api_key="custom-image-key",
+            )
+
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "http://192.0.2.50:8000/v1/images/generations")
+        self.assertEqual(request.get_header("Authorization"), "Bearer custom-image-key")
+        payload = json.loads(request.data)
+        self.assertEqual(payload["prompt"], "a glass server room")
+        self.assertEqual(payload["response_format"], "b64_json")
+        self.assertEqual(result["images"][0]["mime_type"], "image/png")
+        self.assertEqual(result["endpoint"], "http://192.0.2.50:8000/v1")
+
+    def test_rejects_invalid_image_parameters(self):
+        with self.assertRaises(AigcError):
+            self.aigc._build_payload({"prompt": ""})
+        with self.assertRaises(AigcError):
+            self.aigc._build_payload({"prompt": "x", "size": "4096x4096"})
+        with self.assertRaises(AigcError):
+            self.aigc._build_payload({"prompt": "x", "n": 9})
 
 
 class ModelChatValidationTests(unittest.TestCase):

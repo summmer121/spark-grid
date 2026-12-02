@@ -33,6 +33,7 @@ from .config import Settings, load_settings
 from .db import Database, sanitize_error_message
 from .discovery import DiscoveryService
 from .model_chat import ChatError, ModelChat
+from .model_aigc import AigcError, ModelAIGC
 from .model_control import ModelControl, ModelControlError
 from .model_monitor import ModelMonitor
 from .runtime_config import RuntimeConfig
@@ -221,6 +222,7 @@ class SparkGridApp:
         self.model_monitor = ModelMonitor(self.db, self.config)
         self.model_control = ModelControl(self.db, self.config)
         self.model_chat = ModelChat(self.db, self.config, self.model_control)
+        self.model_aigc = ModelAIGC()
         self.updates = UpdateManager(settings)
 
     def start(self) -> None:
@@ -745,6 +747,12 @@ class SparkGridHandler(BaseHTTPRequestHandler):
             if path == "/api/model/chat/stream":
                 self._model_chat_stream()
                 return
+            if path == "/api/model/aigc":
+                self._model_aigc(user)
+                return
+            if path == "/api/model/aigc/info":
+                self._model_aigc_info(user)
+                return
             if path == "/api/nodes/bulk":
                 self._bulk_add_nodes(user)
                 return
@@ -1148,6 +1156,44 @@ class SparkGridHandler(BaseHTTPRequestHandler):
         except ChatError as exc:
             self._error(502, str(exc))
             return
+        self._json(result)
+
+    def _model_aigc(self, user: dict[str, Any]) -> None:
+        payload = self._read_json(max_bytes=1_000_000)
+        api_key = str(payload.pop("api_key", "") or "").strip() or None
+        try:
+            result = self.app.model_aigc.generate(payload, api_key=api_key)
+        except AigcError as exc:
+            self._error(502, str(exc))
+            return
+        metrics = result.get("metrics") or {}
+        self.app.db.add_audit(
+            user,
+            "model.aigc",
+            str(result.get("endpoint") or result.get("model") or "image"),
+            json.dumps(metrics, ensure_ascii=False),
+            self.client_address[0],
+        )
+        self._json(result)
+
+    def _model_aigc_info(self, user: dict[str, Any]) -> None:
+        payload = self._read_json(max_bytes=64_000)
+        api_key = str(payload.pop("api_key", "") or "").strip() or None
+        try:
+            result = self.app.model_aigc.info(
+                payload.get("endpoint"),
+                api_key=api_key,
+            )
+        except AigcError as exc:
+            self._error(502, str(exc))
+            return
+        self.app.db.add_audit(
+            user,
+            "model.aigc.info",
+            str(result.get("endpoint") or ""),
+            f"models={len(result.get('models') or [])}",
+            self.client_address[0],
+        )
         self._json(result)
 
     def _model_service_action(self, user: dict[str, Any] | None) -> None:

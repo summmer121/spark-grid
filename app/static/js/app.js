@@ -30,6 +30,24 @@
       lastStats: null,
       totals: { turns: 0, prompt: 0, completion: 0, genMs: 0 },
     },
+    aigcInfo: null,
+    aigc: {
+      endpoint: "",
+      apiKey: "",
+      connecting: false,
+      prompt: "",
+      negativePrompt: "",
+      model: "",
+      size: "1024x1024",
+      count: 1,
+      steps: "",
+      guidance: "",
+      seed: "",
+      busy: false,
+      images: [],
+      lastError: "",
+      metrics: null,
+    },
     discovery: null,
     audit: [],
     settings: null,
@@ -85,6 +103,7 @@
     overview: { eyebrow: "CLUSTER OVERVIEW", title: "集群总览" },
     model: { eyebrow: "MODEL RUNTIME", title: "模型管理" },
     chat: { eyebrow: "CHAT TEST", title: "会话测试" },
+    aigc: { eyebrow: "AIGC IMAGE TEST", title: "AIGC 测试" },
     keymgr: { eyebrow: "API KEY", title: "API Key 管理" },
     nodes: { eyebrow: "NODE INVENTORY", title: "节点管理" },
     discovery: { eyebrow: "LAN DISCOVERY", title: "局域网发现" },
@@ -573,6 +592,12 @@
   async function boot() {
     bindEvents();
     try {
+      state.aigc.endpoint =
+        localStorage.getItem("spark-grid-aigc-endpoint") || "";
+    } catch (_error) {
+      state.aigc.endpoint = "";
+    }
+    try {
       const bootstrap = await api("/api/bootstrap");
       state.version = String(bootstrap.version || "");
       state.commit = String(bootstrap.commit || "");
@@ -725,7 +750,7 @@
     });
   }
 
-  const MODEL_VIEWS = new Set(["model", "chat", "keymgr"]);
+  const MODEL_VIEWS = new Set(["model", "chat", "aigc", "keymgr"]);
 
   function navigate(view, loadData = true) {
     if (!viewMeta[view]) view = "overview";
@@ -750,6 +775,7 @@
       if (view === "discovery") loadDiscovery();
       if (view === "alerts") loadAlertRules();
       if (view === "chat") loadChatInfo();
+      if (view === "aigc") loadAigcInfo();
       if (view === "keymgr") loadKeyInfo();
       if (view === "audit") loadAudit();
       if (view === "model") {
@@ -786,6 +812,9 @@
       case "chat":
         renderChat();
         break;
+      case "aigc":
+        renderAigc();
+        break;
       case "keymgr":
         renderKeyManager();
         break;
@@ -817,6 +846,17 @@
           <li><strong>在线判定</strong>：连续采集失败达到阈值即标记离线，恢复后自动转回在线。</li>
           <li><strong>指标口径</strong>：CPU / 内存 / GPU 均取自节点本地采样；GPU 默认使用驱动利用率，个别型号驱动值不可信时可改用功耗估算。</li>
           <li><strong>采样间隔</strong>：可在系统设置中调整，页面标题处显示当前间隔，右上角显示最近同步时间。</li>
+        </ul>`,
+    },
+    aigc: {
+      title: "AIGC 图像测试说明",
+      html: `<p>通过自定义 OpenAI 兼容图片接口调用自己的 <code>vllm-omni</code> 图像生成服务。</p>
+        <ul>
+          <li><strong>接口</strong>：<code>/v1/images/generations</code>，图片以 Base64 返回后由中心服务转发。</li>
+          <li><strong>连接</strong>：填写 API Base URL 和 API Key，不依赖 HEAD 节点，也不会自动探测集群模型端口。</li>
+          <li><strong>模型</strong>：可从自定义服务的 <code>/v1/models</code> 获取，也可以直接填写 Qwen-Image 模型别名。</li>
+          <li><strong>参数</strong>：支持尺寸、数量、负面提示词、推理步数、引导系数和随机种子。</li>
+          <li><strong>安全</strong>：API URL 可保存在浏览器本地，API Key 只保存在当前页面内存，不写入数据库。</li>
         </ul>`,
     },
     nodes: {
@@ -3225,6 +3265,236 @@
     refreshIcons($("#content"));
   }
 
+  function aigcGalleryHtml() {
+    const images = state.aigc.images || [];
+    if (!images.length) {
+      return `
+        <div class="aigc-empty">
+          ${icon("image-plus")}
+          <strong>等待生成图片</strong>
+          <span>输入提示词后生成结果会显示在这里</span>
+        </div>
+      `;
+    }
+    return images.map((image, index) => {
+      const mime = image.mime_type || "image/png";
+      const source = `data:${mime};base64,${image.b64_json}`;
+      return `
+        <figure class="aigc-result">
+          <img src="${source}" alt="AIGC 生成结果 ${index + 1}">
+          <figcaption>
+            <div>
+              <strong>生成结果 ${index + 1}</strong>
+              <span>${formatBytes(image.bytes)} · ${escapeHtml(mime)}</span>
+            </div>
+            <a class="button secondary compact" href="${source}" download="spark-grid-aigc-${Date.now()}-${index + 1}.${mime === "image/jpeg" ? "jpg" : mime.split("/")[1] || "png"}">
+              ${icon("download")}<span>下载</span>
+            </a>
+          </figcaption>
+          ${image.revised_prompt ? `<p>${escapeHtml(image.revised_prompt)}</p>` : ""}
+        </figure>
+      `;
+    }).join("");
+  }
+
+  function renderAigc() {
+    const info = state.aigcInfo;
+    const models = info?.models || [];
+    const selectedModel = state.aigc.model || models[0] || "";
+    const modelOptions = models
+      .map((model) => `<option value="${escapeHtml(model)}"></option>`)
+      .join("");
+    const sizes = [
+      ["512x512", "512 × 512"],
+      ["768x768", "768 × 768"],
+      ["1024x1024", "1024 × 1024"],
+      ["1328x1328", "1328 × 1328"],
+      ["1536x1024", "1536 × 1024"],
+      ["1024x1536", "1024 × 1536"],
+    ];
+    const busy = state.aigc.busy;
+    const connecting = state.aigc.connecting;
+    const metrics = state.aigc.metrics;
+    const connected = info?.available && info.endpoint === state.aigc.endpoint;
+    $("#content").innerHTML = `
+      ${pageHead(
+        "AIGC 图像测试",
+        state.aigc.endpoint
+          ? (connected ? `已连接 ${info.endpoint}` : "已配置自定义图片服务")
+          : "配置自定义图片服务",
+        `<button class="button ghost compact" data-action="aigc-connect">${icon(connecting ? "loader-circle" : "plug", connecting ? "spin" : "")}<span>${connecting ? "连接中" : "连接服务"}</span></button>`,
+        "aigc",
+      )}
+      ${state.aigc.lastError ? `<div class="chat-offline">${icon("triangle-alert")}<span>${escapeHtml(state.aigc.lastError)}</span></div>` : ""}
+      <section class="aigc-layout">
+        <div class="aigc-panel">
+          <form id="aigcForm" class="aigc-generator">
+            <div class="aigc-prompt-head">
+              <span>${icon("wand-sparkles")} 图片提示词</span>
+              <small>QWEN IMAGE · VLLM-OMNI</small>
+            </div>
+            <textarea id="aigcPrompt" name="prompt" rows="4" maxlength="4000" placeholder="描述要生成的画面、主体、风格、构图、光线和细节">${escapeHtml(state.aigc.prompt)}</textarea>
+            <div class="aigc-generate-actions">
+              <span class="chat-hint">${selectedModel ? `模型 ${escapeHtml(selectedModel)}` : "使用服务默认模型"}</span>
+              <button class="primary-button" type="submit" ${busy || !state.aigc.endpoint ? "disabled" : ""}>
+                ${icon(busy ? "loader-circle" : "sparkles", busy ? "spin" : "")}
+                <span>${busy ? "生成中" : "生成图片"}</span>
+              </button>
+            </div>
+          </form>
+          <div class="aigc-gallery ${busy ? "busy" : ""}">
+            ${busy ? `<div class="aigc-generating">${icon("loader-circle", "spin")}<strong>正在生成图片</strong><span>${escapeHtml(state.aigc.size)} · ${state.aigc.count} 张</span></div>` : aigcGalleryHtml()}
+          </div>
+        </div>
+        <aside class="aigc-options">
+          <div class="aigc-options-head"><span>生成参数</span><small>GENERATION</small></div>
+          <div class="aigc-connection">
+            <div class="aigc-connection-head">
+              <span>自定义服务</span>
+              <small class="${connected ? "connected" : ""}">${connected ? "已连接" : "未连接"}</small>
+            </div>
+            <label class="field"><span>API Base URL</span><input class="text-input" id="aigcEndpoint" name="endpoint" form="aigcForm" value="${escapeHtml(state.aigc.endpoint)}" placeholder="http://192.168.10.11:8000/v1"></label>
+            <label class="field"><span>API Key</span><input class="text-input" id="aigcApiKey" name="api_key" form="aigcForm" type="password" autocomplete="new-password" spellcheck="false" value="${escapeHtml(state.aigc.apiKey)}" placeholder="可留空"></label>
+            <button class="button secondary compact" type="button" data-action="aigc-connect" ${connecting ? "disabled" : ""}>${icon(connecting ? "loader-circle" : "plug", connecting ? "spin" : "")}<span>${connecting ? "连接中" : "获取模型列表"}</span></button>
+          </div>
+          <label class="field"><span>模型</span><input class="text-input" name="model" form="aigcForm" list="aigcModels" value="${escapeHtml(selectedModel)}" placeholder="可选，留空使用服务默认模型"><datalist id="aigcModels">${modelOptions}</datalist></label>
+          <div class="aigc-option-grid">
+            <label class="field"><span>尺寸</span><select class="select" name="size" form="aigcForm">${sizes.map(([value, label]) => `<option value="${value}" ${state.aigc.size === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+            <label class="field"><span>数量</span><select class="select" name="count" form="aigcForm">${[1, 2, 3, 4].map((count) => `<option value="${count}" ${Number(state.aigc.count) === count ? "selected" : ""}>${count} 张</option>`).join("")}</select></label>
+          </div>
+          <label class="field"><span>负面提示词</span><textarea class="textarea aigc-negative" name="negative_prompt" form="aigcForm" rows="3" maxlength="4000" placeholder="不希望出现的元素、风格或质量问题">${escapeHtml(state.aigc.negativePrompt)}</textarea></label>
+          <details class="aigc-advanced">
+            <summary>高级参数</summary>
+            <div class="aigc-option-grid">
+              <label class="field"><span>推理步数</span><input class="text-input" name="num_inference_steps" form="aigcForm" inputmode="numeric" value="${escapeHtml(state.aigc.steps)}" placeholder="模型默认"></label>
+              <label class="field"><span>引导系数</span><input class="text-input" name="guidance_scale" form="aigcForm" inputmode="decimal" value="${escapeHtml(state.aigc.guidance)}" placeholder="模型默认"></label>
+            </div>
+            <label class="field"><span>随机种子</span><input class="text-input" name="seed" form="aigcForm" inputmode="numeric" value="${escapeHtml(state.aigc.seed)}" placeholder="留空随机"></label>
+          </details>
+          <div class="aigc-metrics">
+            <div><span>耗时</span><strong>${metrics ? `${(Number(metrics.total_ms) / 1000).toFixed(2)} s` : "—"}</strong></div>
+            <div><span>数量</span><strong>${metrics ? metrics.count : "—"}</strong></div>
+            <div><span>尺寸</span><strong>${metrics?.size || "—"}</strong></div>
+          </div>
+        </aside>
+      </section>
+    `;
+    refreshIcons($("#content"));
+  }
+
+  function readAigcConnectionFromForm() {
+    state.aigc.endpoint = String(
+      $("#aigcEndpoint")?.value ?? state.aigc.endpoint,
+    ).trim();
+    state.aigc.apiKey = String(
+      $("#aigcApiKey")?.value ?? state.aigc.apiKey,
+    ).trim();
+    try {
+      if (state.aigc.endpoint) {
+        localStorage.setItem("spark-grid-aigc-endpoint", state.aigc.endpoint);
+      } else {
+        localStorage.removeItem("spark-grid-aigc-endpoint");
+      }
+    } catch (_error) {
+      // URL persistence is optional.
+    }
+  }
+
+  async function loadAigcInfo() {
+    readAigcConnectionFromForm();
+    if (!state.aigc.endpoint) {
+      state.aigcInfo = null;
+      state.aigc.lastError = "";
+      renderAigc();
+      return;
+    }
+    state.aigc.connecting = true;
+    state.aigc.lastError = "";
+    renderAigc();
+    try {
+      state.aigcInfo = await api("/api/model/aigc/info", {
+        method: "POST",
+        body: {
+          endpoint: state.aigc.endpoint,
+          api_key: state.aigc.apiKey || undefined,
+        },
+      });
+      state.aigc.endpoint = state.aigcInfo.endpoint || state.aigc.endpoint;
+      if (!state.aigc.model && state.aigcInfo.models?.length) {
+        state.aigc.model = state.aigcInfo.models[0];
+      }
+      showToast("图片服务连接成功", "success");
+    } catch (error) {
+      state.aigcInfo = { available: false, error: error.message, models: [], endpoint: state.aigc.endpoint };
+      state.aigc.lastError = error.message;
+      showToast(error.message, "error");
+    } finally {
+      state.aigc.connecting = false;
+      if (state.view === "aigc") renderAigc();
+    }
+  }
+
+  async function submitAigcForm(form) {
+    if (state.aigc.busy) return;
+    const data = new FormData(form);
+    const prompt = String(data.get("prompt") || "").trim();
+    if (!prompt) {
+      showToast("请输入图片提示词", "error");
+      $("#aigcPrompt")?.focus();
+      return;
+    }
+    state.aigc.endpoint = String(data.get("endpoint") || "").trim();
+    state.aigc.apiKey = String(data.get("api_key") || "").trim();
+    if (!state.aigc.endpoint) {
+      showToast("请填写 API Base URL", "error");
+      $("#aigcEndpoint")?.focus();
+      return;
+    }
+    try {
+      localStorage.setItem("spark-grid-aigc-endpoint", state.aigc.endpoint);
+    } catch (_error) {
+      // URL persistence is optional.
+    }
+    state.aigc.prompt = prompt;
+    state.aigc.model = String(data.get("model") || "").trim();
+    state.aigc.size = String(data.get("size") || "1024x1024");
+    state.aigc.count = Number(data.get("count") || 1);
+    state.aigc.negativePrompt = String(data.get("negative_prompt") || "").trim();
+    state.aigc.steps = String(data.get("num_inference_steps") || "").trim();
+    state.aigc.guidance = String(data.get("guidance_scale") || "").trim();
+    state.aigc.seed = String(data.get("seed") || "").trim();
+    state.aigc.busy = true;
+    state.aigc.lastError = "";
+    state.aigc.images = [];
+    renderAigc();
+    try {
+      const result = await api("/api/model/aigc", {
+        method: "POST",
+        body: {
+          endpoint: state.aigc.endpoint,
+          prompt: state.aigc.prompt,
+          negative_prompt: state.aigc.negativePrompt,
+          model: state.aigc.model,
+          size: state.aigc.size,
+          n: state.aigc.count,
+          num_inference_steps: state.aigc.steps,
+          guidance_scale: state.aigc.guidance,
+          seed: state.aigc.seed,
+          api_key: state.aigc.apiKey || undefined,
+        },
+      });
+      state.aigc.images = result.images || [];
+      state.aigc.metrics = result.metrics || null;
+      showToast(`已生成 ${state.aigc.images.length} 张图片`, "success");
+    } catch (error) {
+      state.aigc.lastError = error.message;
+      showToast(error.message, "error");
+    } finally {
+      state.aigc.busy = false;
+      if (state.view === "aigc") renderAigc();
+    }
+  }
+
   function openChatManualKey() {
     state.chat.manualKeyOpen = true;
     renderChat();
@@ -4859,6 +5129,8 @@
           openHelp(actionElement.dataset.help);
         } else if (action === "chat-send") {
           await sendChat();
+        } else if (action === "aigc-connect") {
+          await loadAigcInfo();
         } else if (action === "key-refresh") {
           await loadKeyInfo();
         } else if (action === "key-toggle-visible") {
@@ -5001,6 +5273,7 @@
         const extra = kind === "group" ? { group_name: raw } : { tags: raw };
         await executeBatch(kind, extra);
       } else if (form.id === "settingsForm") await saveSettings(form);
+      else if (form.id === "aigcForm") await submitAigcForm(form);
     });
 
     document.addEventListener("paste", async (event) => {
