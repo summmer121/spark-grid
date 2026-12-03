@@ -284,7 +284,7 @@ class SparkGridApp:
             if node["status"] == "online" and node.get("latest_metrics")
         ]
 
-        def average(path: tuple[str, ...]) -> float:
+        def average(path: tuple[str, ...], digits: int = 1) -> float:
             values: list[float] = []
             for node in online_nodes:
                 current: Any = node.get("latest_metrics") or {}
@@ -295,7 +295,7 @@ class SparkGridApp:
                     current = current.get(key)
                 if isinstance(current, (int, float)):
                     values.append(float(current))
-            return round(sum(values) / len(values), 1) if values else 0.0
+            return round(sum(values) / len(values), digits) if values else 0.0
 
         def gpu_average() -> float:
             values: list[float] = []
@@ -312,7 +312,7 @@ class SparkGridApp:
             "online": len(online_nodes),
             "offline": sum(node["status"] == "offline" for node in nodes),
             "paused": sum(node["status"] == "paused" for node in nodes),
-            "load_1_avg": average(("resources", "load_1")),
+            "load_1_avg": average(("resources", "load_1"), 2),
             "cpu_count_avg": average(("resources", "cpu_count")),
             "cpu_avg": average(("resources", "cpu_percent")),
             "memory_avg": average(("resources", "memory_percent")),

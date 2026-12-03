@@ -1053,11 +1053,11 @@ svg {
   white-space: nowrap;
 }
 
-.network-summary-card .summary-label {
+.summary-trend-card .summary-label {
   padding-right: clamp(58px, 42%, 112px);
 }
 
-.network-spark-button {
+.summary-trend-button {
   position: absolute;
   z-index: 2;
   top: 9px;
@@ -1071,14 +1071,14 @@ svg {
   cursor: pointer;
 }
 
-.network-spark-button:hover,
-.network-spark-button:focus-visible {
+.summary-trend-button:hover,
+.summary-trend-button:focus-visible {
   border-color: rgba(85, 212, 238, 0.3);
   background: rgba(85, 212, 238, 0.06);
   outline: none;
 }
 
-.network-spark-button canvas {
+.summary-trend-button canvas {
   display: block;
   width: 100%;
   height: 100%;
@@ -1266,6 +1266,10 @@ svg {
 
 .network-selection-head > div:first-child strong {
   font: 11px/1.2 Consolas, monospace;
+}
+
+.metric-history-selection .network-selection-head {
+  border-bottom: 0;
 }
 
 .network-selection-values {

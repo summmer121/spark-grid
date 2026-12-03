@@ -185,6 +185,7 @@ class DatabaseTests(unittest.TestCase):
                         "cpu_percent": 11.5,
                         "memory_percent": 22.5,
                         "temperature_max": 45,
+                        "load_1": 1.25,
                         "rx_rate": 100,
                         "tx_rate": 200,
                     },
@@ -203,9 +204,11 @@ class DatabaseTests(unittest.TestCase):
             history = db.load_history(node["id"])
             self.assertEqual(len(history), 1)
             self.assertEqual(history[0]["gpu"], 2.0)
+            self.assertEqual(history[0]["load_1"], 1.25)
             ranged = db.load_history_range(node["id"], 30)
             self.assertEqual(len(ranged), 1)
             self.assertEqual(ranged[0]["cpu"], 11.5)
+            self.assertEqual(ranged[0]["load_1"], 1.25)
             peak = db.load_network_peak(30)
             self.assertIsNotNone(peak)
             self.assertEqual(peak["total"], 300.0)
@@ -538,6 +541,9 @@ class DeploymentConfigTests(unittest.TestCase):
         self.assertIn('action === "open-network-history"', frontend)
         self.assertIn('action === "network-history-range"', frontend)
         self.assertIn("networkHistorySelectionHtml", frontend)
+        self.assertIn('action === "open-metric-history"', frontend)
+        self.assertIn('action === "metric-history-range"', frontend)
+        self.assertIn("metricHistorySelectionHtml", frontend)
         self.assertIn("resolvedOptions().timeZone", frontend)
         self.assertNotIn('ui_timezone", "Asia/Shanghai"', frontend)
         self.assertNotIn("/home/spark/spark-monitor", system_unit)
@@ -1103,7 +1109,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.4.2")
+        self.assertEqual(info["version"], "0.5.0")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)

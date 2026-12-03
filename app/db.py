@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS metrics_history (
     memory REAL,
     gpu REAL,
     temperature REAL,
+    load_1 REAL,
     rx_rate REAL,
     tx_rate REAL
 );
@@ -195,6 +196,9 @@ class Database:
                 connection, "nodes", "last_error", "TEXT NOT NULL DEFAULT ''"
             )
             self._ensure_column(connection, "nodes", "last_error_at", "INTEGER")
+            self._ensure_column(
+                connection, "metrics_history", "load_1", "REAL"
+            )
             self._ensure_column(
                 connection, "discovered_nodes", "ssh_user", "TEXT NOT NULL DEFAULT ''"
             )
@@ -477,8 +481,9 @@ class Database:
             connection.execute(
                 """
                 INSERT INTO metrics_history(
-                    node_id, ts, cpu, memory, gpu, temperature, rx_rate, tx_rate
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    node_id, ts, cpu, memory, gpu, temperature, load_1,
+                    rx_rate, tx_rate
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     node_id,
@@ -487,6 +492,7 @@ class Database:
                     compact.get("memory", resources.get("memory_percent")),
                     compact.get("gpu", gpu_util),
                     compact.get("temperature", resources.get("temperature_max")),
+                    resources.get("load_1"),
                     compact.get("rx_rate", resources.get("rx_rate")),
                     compact.get("tx_rate", resources.get("tx_rate")),
                 ),
@@ -613,7 +619,7 @@ class Database:
         with self.connect() as connection:
             rows = connection.execute(
                 """
-                SELECT ts, cpu, memory, gpu, temperature, rx_rate, tx_rate
+                SELECT ts, cpu, memory, gpu, temperature, load_1, rx_rate, tx_rate
                 FROM metrics_history
                 WHERE node_id = ?
                 ORDER BY ts DESC
@@ -637,6 +643,7 @@ class Database:
                     AVG(memory) AS memory,
                     AVG(gpu) AS gpu,
                     AVG(temperature) AS temperature,
+                    AVG(load_1) AS load_1,
                     AVG(rx_rate) AS rx_rate,
                     AVG(tx_rate) AS tx_rate
                 FROM metrics_history
@@ -657,7 +664,9 @@ class Database:
         return [
             {
                 ("ts" if key == "bucket_ts" else key): (
-                    round(value, 1) if isinstance(value, float) else value
+                    round(value, 2 if key == "load_1" else 1)
+                    if isinstance(value, float)
+                    else value
                 )
                 for key, value in dict(row).items()
             }

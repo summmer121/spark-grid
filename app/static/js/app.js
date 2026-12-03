@@ -88,6 +88,12 @@
     historyRange: 30,
     historyData: null,
     historyLoading: false,
+    metricHistoryMetric: "cpu",
+    metricHistoryRange: 30,
+    metricHistoryData: null,
+    metricHistoryLoading: false,
+    metricHistoryRequestId: 0,
+    metricHistorySelectedTs: null,
     clusterHistory: null,
     clusterNetworkSeries: null,
     clusterHistoryLoading: false,
@@ -1043,13 +1049,14 @@
 
   function summaryCard(key, label, iconName, value, unit, percent, tone = "", detail = "") {
     const networkCard = key === "network";
+    const trendCard = ["load", "cpu", "gpu", "memory", "network"].includes(key);
     return `
-      <article class="summary-card ${tone === "primary" ? "primary" : ""} ${networkCard ? "network-summary-card" : ""}" data-summary-key="${key}">
+      <article class="summary-card ${tone === "primary" ? "primary" : ""} ${trendCard ? "summary-trend-card" : ""} ${networkCard ? "network-summary-card" : ""}" data-summary-key="${key}">
         <div class="summary-label">${icon(iconName)}<span>${escapeHtml(label)}</span></div>
         <div class="summary-value"><strong data-summary-value>${escapeHtml(value)}</strong><span data-summary-unit>${escapeHtml(unit)}</span></div>
-        ${networkCard ? `
-          <button class="network-spark-button" type="button" data-action="open-network-history" title="查看网络吞吐历史与具体数据" aria-label="查看网络吞吐历史与具体数据">
-            <canvas data-network-summary-chart aria-hidden="true"></canvas>
+        ${trendCard ? `
+          <button class="summary-trend-button" type="button" data-action="${networkCard ? "open-network-history" : "open-metric-history"}" data-metric="${key}" title="查看${escapeHtml(label)}历史趋势" aria-label="查看${escapeHtml(label)}历史趋势">
+            <canvas ${networkCard ? "data-network-summary-chart" : `data-summary-trend-chart="${key}"`} aria-hidden="true"></canvas>
           </button>
         ` : ""}
         <div class="summary-meter"><i data-summary-meter class="${tone && tone !== "primary" ? tone : ""}" style="width:${Math.max(0, Math.min(100, Number(percent) || 0))}%"></i></div>
@@ -1513,6 +1520,7 @@
       };
     });
     drawNetworkSummaryChart();
+    drawSummaryTrendCharts();
   }
 
   function aggregateNetworkHistory(series, minutes = state.networkHistoryRange) {
@@ -1575,6 +1583,87 @@
           byNode,
         };
       });
+  }
+
+  const METRIC_HISTORY_CONFIG = {
+    load: {
+      key: "load_1",
+      label: "系统负载",
+      unit: "load",
+      color: "#68a2ff",
+      digits: 2,
+      max: null,
+    },
+    cpu: {
+      key: "cpu",
+      label: "CPU 利用率",
+      unit: "%",
+      color: "#45d17a",
+      digits: 1,
+      max: 100,
+    },
+    gpu: {
+      key: "gpu",
+      label: "GPU 负载",
+      unit: "%",
+      color: "#f1b94c",
+      digits: 1,
+      max: 100,
+    },
+    memory: {
+      key: "memory",
+      label: "统一内存",
+      unit: "%",
+      color: "#68a2ff",
+      digits: 1,
+      max: 100,
+    },
+  };
+
+  function metricDisplayValue(metric, value) {
+    const config = METRIC_HISTORY_CONFIG[metric] || METRIC_HISTORY_CONFIG.cpu;
+    const number = Number(value);
+    if (!Number.isFinite(number)) return "—";
+    return `${number.toFixed(config.digits)}${config.unit === "%" ? "%" : ""}`;
+  }
+
+  function aggregateClusterMetricHistory(metric, series, minutes) {
+    const config = METRIC_HISTORY_CONFIG[metric];
+    if (!config || !series || typeof series !== "object") return [];
+    const pointTarget = Math.max(
+      1,
+      Number(settingValue("ui_history_points", 120)) || 120,
+    );
+    const bucketSeconds = Math.max(
+      1,
+      Math.ceil((Math.max(1, Number(minutes) || 30) * 60) / pointTarget),
+    );
+    const buckets = new Map();
+    for (const history of Object.values(series)) {
+      if (!Array.isArray(history)) continue;
+      for (const item of history) {
+        const ts = Number(item?.ts);
+        const rawValue = item?.[config.key];
+        if (rawValue == null || rawValue === "") continue;
+        const value = Number(rawValue);
+        if (!Number.isFinite(ts) || !Number.isFinite(value)) continue;
+        const bucketTs = Math.floor(ts / bucketSeconds) * bucketSeconds;
+        let bucket = buckets.get(bucketTs);
+        if (!bucket) {
+          bucket = { sum: 0, count: 0 };
+          buckets.set(bucketTs, bucket);
+        }
+        bucket.sum += value;
+        bucket.count += 1;
+      }
+    }
+    return Array.from(buckets.entries())
+      .sort(([left], [right]) => left - right)
+      .map(([ts, bucket]) => ({
+        ts,
+        value: bucket.count ? bucket.sum / bucket.count : 0,
+      }))
+      .filter((point) => Number.isFinite(point.value));
   }
 
   function networkPointTime(point) {
@@ -1743,6 +1832,246 @@
       padding: 3,
       max: Math.max(1, ...values) * 1.08,
     });
+  }
+
+  function drawSummaryTrendCharts() {
+    $$("canvas[data-summary-trend-chart]").forEach((canvas) => {
+      const metric = String(canvas.dataset.summaryTrendChart || "");
+      const config = METRIC_HISTORY_CONFIG[metric];
+      if (!config) return;
+      const points = aggregateClusterMetricHistory(
+        metric,
+        state.clusterHistory,
+        state.historyRange,
+      );
+      const values = points.map((point) => point.value);
+      if (!values.length) {
+        const summary = state.dashboard?.summary;
+        const fallback =
+          metric === "load"
+            ? summary?.load_1_avg
+            : metric === "cpu"
+              ? summary?.cpu_avg
+              : metric === "gpu"
+                ? summary?.gpu_avg
+                : summary?.memory_avg;
+        values.push(Number(fallback) || 0);
+      }
+      if (values.length === 1) values.unshift(values[0]);
+      drawSeriesCanvas(
+        canvas,
+        [{ values, color: config.color, fill: true, width: 1.4 }],
+        {
+          grid: false,
+          padding: 3,
+          max: config.max || Math.max(1, ...values) * 1.15,
+        },
+      );
+    });
+  }
+
+  function metricHistoryModalHtml() {
+    const metric = state.metricHistoryMetric;
+    const config = METRIC_HISTORY_CONFIG[metric] || METRIC_HISTORY_CONFIG.cpu;
+    const points = Array.isArray(state.metricHistoryData)
+      ? state.metricHistoryData
+      : [];
+    const latest = points.at(-1);
+    const peak = points.length
+      ? Math.max(...points.map((point) => point.value))
+      : null;
+    const average = points.length
+      ? points.reduce((total, point) => total + point.value, 0) / points.length
+      : null;
+    const ranges = configuredHistoryRanges();
+    return `
+      <div class="modal wide network-history-modal metric-history-modal">
+        <div class="modal-head">
+          <div>
+            <h3>${escapeHtml(config.label)}趋势</h3>
+            <span class="network-history-subtitle">集群节点平均 · ${escapeHtml(formatHistoryRange(state.metricHistoryRange))}</span>
+          </div>
+          <button class="icon-button subtle" data-action="close-modal" title="关闭" aria-label="关闭">${icon("x")}</button>
+        </div>
+        <div class="modal-body">
+          <div class="history-range-group network-history-ranges" aria-label="${escapeHtml(config.label)}历史时间范围">
+            ${ranges.map((minutes) => `
+              <button class="${Number(state.metricHistoryRange) === Number(minutes) ? "active" : ""}" data-action="metric-history-range" data-minutes="${minutes}">
+                ${Number(minutes) < 60 ? `${minutes} 分钟` : formatHistoryRange(minutes)}
+              </button>
+            `).join("")}
+          </div>
+          <div class="network-history-stats">
+            <div><span>当前</span><strong>${latest ? metricDisplayValue(metric, latest.value) : "—"}</strong></div>
+            <div><span>峰值</span><strong>${Number.isFinite(peak) ? metricDisplayValue(metric, peak) : "—"}</strong></div>
+            <div><span>均值</span><strong>${Number.isFinite(average) ? metricDisplayValue(metric, average) : "—"}</strong></div>
+            <div><span>采样点</span><strong>${state.metricHistoryLoading ? "读取中" : formatNumber(points.length, 0)}</strong></div>
+          </div>
+          <div class="network-history-chart-wrap">
+            <canvas class="network-history-chart metric-history-chart" data-metric-detail-chart aria-label="${escapeHtml(config.label)}历史趋势"></canvas>
+            <div class="network-history-tooltip" data-metric-detail-tooltip hidden></div>
+            ${!state.metricHistoryLoading && !points.length ? '<div class="chart-empty">当前时间范围内没有历史数据</div>' : ""}
+          </div>
+          <div id="metricHistorySelection" class="network-history-selection metric-history-selection">
+            ${state.metricHistoryLoading ? '<div class="network-selection-loading">正在读取历史数据</div>' : metricHistorySelectionHtml(points)}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function metricHistorySelectionHtml(points) {
+    if (!points.length) {
+      return `
+        <div class="network-selection-empty">
+          ${icon("chart-no-axes-combined")}
+          <span>当前时间范围内没有历史数据</span>
+        </div>
+      `;
+    }
+    const rawSelectedTs = state.metricHistorySelectedTs;
+    const selectedTs =
+      rawSelectedTs == null ? Number.NaN : Number(rawSelectedTs);
+    const point = Number.isFinite(selectedTs)
+      ? points.reduce(
+          (nearest, item) =>
+            Math.abs(item.ts - selectedTs) < Math.abs(nearest.ts - selectedTs)
+              ? item
+              : nearest,
+          points[0],
+        )
+      : points.at(-1);
+    const metric = state.metricHistoryMetric;
+    const config = METRIC_HISTORY_CONFIG[metric] || METRIC_HISTORY_CONFIG.cpu;
+    return `
+      <div class="network-selection-head metric-selection-head">
+        <div>
+          <span>${Number.isFinite(selectedTs) ? "选中采样点" : "最新采样点"}</span>
+          <strong>${escapeHtml(formatDateTime(point.ts))}</strong>
+        </div>
+        <div class="network-selection-values">
+          <span>${escapeHtml(config.label)} <strong>${metricDisplayValue(metric, point.value)}</strong></span>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderMetricHistoryModal() {
+    openModal(metricHistoryModalHtml());
+    requestAnimationFrame(drawMetricHistoryChart);
+  }
+
+  function drawMetricHistoryChart() {
+    const canvas = $("canvas[data-metric-detail-chart]");
+    if (!canvas) return;
+    const metric = state.metricHistoryMetric;
+    const config = METRIC_HISTORY_CONFIG[metric] || METRIC_HISTORY_CONFIG.cpu;
+    const points = Array.isArray(state.metricHistoryData)
+      ? state.metricHistoryData
+      : [];
+    const rawSelectedTs = state.metricHistorySelectedTs;
+    const selectedTs =
+      rawSelectedTs == null ? Number.NaN : Number(rawSelectedTs);
+    let selectedIndex = null;
+    if (points.length && Number.isFinite(selectedTs)) {
+      selectedIndex = points.reduce(
+        (nearest, point, index) =>
+          Math.abs(point.ts - selectedTs) <
+          Math.abs(points[nearest].ts - selectedTs)
+            ? index
+            : nearest,
+        0,
+      );
+    }
+    const max =
+      config.max ||
+      Math.max(1, ...points.map((point) => point.value)) * 1.15;
+    const render = (markerIndex = selectedIndex) => {
+      drawSeriesCanvas(
+        canvas,
+        [
+          {
+            values: points.map((point) => point.value),
+            color: config.color,
+            fill: true,
+            width: 2,
+          },
+        ],
+        { grid: true, padding: 15, max, markerIndex },
+      );
+    };
+    render();
+    const tooltip = $("[data-metric-detail-tooltip]");
+    if (!points.length || !tooltip) return;
+    canvas.onpointermove = (event) => {
+      const bounds = canvas.getBoundingClientRect();
+      const ratio = Math.max(
+        0,
+        Math.min(1, (event.clientX - bounds.left) / bounds.width),
+      );
+      const index = Math.round(ratio * (points.length - 1));
+      const point = points[index];
+      render(index);
+      tooltip.innerHTML = `
+        <strong>${escapeHtml(formatDateTime(point.ts))}</strong>
+        <span>${escapeHtml(config.label)} ${metricDisplayValue(metric, point.value)}</span>
+      `;
+      tooltip.style.left = `${Math.min(bounds.width - 156, Math.max(8, event.clientX - bounds.left + 12))}px`;
+      tooltip.style.top = `${Math.max(8, event.clientY - bounds.top - 54)}px`;
+      tooltip.hidden = false;
+    };
+    canvas.onpointerleave = () => {
+      tooltip.hidden = true;
+      render();
+    };
+    canvas.onclick = (event) => {
+      const bounds = canvas.getBoundingClientRect();
+      const ratio = Math.max(
+        0,
+        Math.min(1, (event.clientX - bounds.left) / bounds.width),
+      );
+      const index = Math.round(ratio * (points.length - 1));
+      state.metricHistorySelectedTs = points[index].ts;
+      const selection = $("#metricHistorySelection");
+      if (selection) selection.innerHTML = metricHistorySelectionHtml(points);
+      render(index);
+    };
+  }
+
+  async function loadMetricHistory(metric, minutes) {
+    const selected = Number(minutes) || Number(settingValue("ui_history_minutes", 30));
+    const requestId = ++state.metricHistoryRequestId;
+    state.metricHistoryMetric = metric;
+    state.metricHistoryRange = selected;
+    state.metricHistoryData = null;
+    state.metricHistorySelectedTs = null;
+    state.metricHistoryLoading = true;
+    renderMetricHistoryModal();
+    try {
+      const payload = await api(`/api/history/cluster?minutes=${selected}`);
+      if (requestId === state.metricHistoryRequestId) {
+        state.metricHistoryData = aggregateClusterMetricHistory(
+          metric,
+          payload.series || {},
+          selected,
+        );
+      }
+    } catch (error) {
+      if (requestId === state.metricHistoryRequestId) {
+        state.metricHistoryData = [];
+        showToast(error.message, "error");
+      }
+    } finally {
+      if (requestId === state.metricHistoryRequestId) {
+        state.metricHistoryLoading = false;
+        if ($(".metric-history-modal")) renderMetricHistoryModal();
+      }
+    }
+  }
+
+  function openMetricHistory(metric) {
+    if (!METRIC_HISTORY_CONFIG[metric]) return;
+    loadMetricHistory(metric, Number(settingValue("ui_history_minutes", 30)));
   }
 
   function updateVersionChrome() {
@@ -1964,6 +2293,7 @@
       drawAllMiniCharts();
       drawModelThroughputCharts();
       drawNetworkDetailChart();
+      drawMetricHistoryChart();
       if (state.drawerNodeId) {
         const node = findNode(state.drawerNodeId);
         if (node) {
@@ -5413,8 +5743,15 @@
           await loadNetworkHistory(
             Number(settingValue("ui_history_minutes", state.historyRange)),
           );
+        } else if (action === "open-metric-history") {
+          openMetricHistory(actionElement.dataset.metric);
         } else if (action === "network-history-range") {
           await loadNetworkHistory(Number(actionElement.dataset.minutes));
+        } else if (action === "metric-history-range") {
+          await loadMetricHistory(
+            state.metricHistoryMetric,
+            Number(actionElement.dataset.minutes),
+          );
         } else if (action === "network-select-peak") {
           selectNetworkPeak();
         } else if (action === "scan-network" || action === "scan-network-inline") {
