@@ -1087,6 +1087,36 @@ svg {
 
 .modal.wide.network-history-modal {
   width: min(820px, 100%);
+  height: min(600px, calc(100dvh - 40px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.network-history-modal > .modal-head {
+  flex: 0 0 auto;
+}
+
+.network-history-modal > .modal-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.metric-history-modal > .modal-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.metric-history-modal .network-history-chart-wrap {
+  flex: 1;
+  min-height: 220px;
+}
+
+.metric-history-modal .network-history-chart {
+  height: 100%;
+  min-height: 220px;
 }
 
 .network-history-modal .modal-head > div {
@@ -1103,6 +1133,7 @@ svg {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   margin-bottom: 12px;
 }
@@ -1115,6 +1146,7 @@ svg {
   display: flex;
   align-items: center;
   gap: 12px;
+  margin-left: auto;
   color: var(--muted);
   font-size: 9px;
   white-space: nowrap;
@@ -1211,6 +1243,11 @@ svg {
   background:
     linear-gradient(rgba(255,255,255,0.016), rgba(255,255,255,0.016)),
     #101415;
+  transition: opacity 120ms ease;
+}
+
+.network-history-modal.is-loading .network-history-chart-wrap {
+  opacity: 0.68;
 }
 
 .network-history-chart {
@@ -5402,6 +5439,12 @@ svg {
   padding: 20px;
   background: rgba(0, 0, 0, 0.67);
   animation: fade-in 150ms ease;
+}
+
+.modal-dialog-shell {
+  display: flex;
+  justify-content: center;
+  width: 100%;
 }
 
 .modal {

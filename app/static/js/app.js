@@ -1810,8 +1810,75 @@
     `;
   }
 
+  function patchNetworkHistoryModal() {
+    const modal = $(".network-history-modal");
+    if (!modal) return false;
+    const points = currentNetworkHistoryPoints();
+    const latest = points.at(-1);
+    const rawPeak = state.networkHistoryPeak;
+    const peak = Number.isFinite(Number(rawPeak?.total))
+      ? Number(rawPeak.total)
+      : points.length
+        ? Math.max(...points.map((point) => point.total))
+        : null;
+    const average = points.length
+      ? points.reduce((total, point) => total + point.total, 0) / points.length
+      : null;
+    const subtitle = $(".network-history-subtitle", modal);
+    if (subtitle) {
+      subtitle.textContent = `集群 RX + TX · ${formatHistoryRange(state.networkHistoryRange)}`;
+    }
+    const ranges = $(".network-history-ranges", modal);
+    if (ranges) {
+      ranges.innerHTML = configuredHistoryRanges().map((minutes) => `
+        <button class="${Number(state.networkHistoryRange) === Number(minutes) ? "active" : ""}" data-action="network-history-range" data-minutes="${minutes}">
+          ${Number(minutes) < 60 ? `${minutes} 分钟` : formatHistoryRange(minutes)}
+        </button>
+      `).join("");
+    }
+    const stats = $(".network-history-stats", modal);
+    if (stats) {
+      stats.innerHTML = `
+        <div><span>当前</span><strong>${latest ? formatThroughput(latest.total) : "—"}</strong></div>
+        <div><span>最高峰值</span><strong title="${rawPeak ? `发生时间 ${escapeHtml(formatDateTime(rawPeak.ts))}` : "聚合曲线最高点"}">${Number.isFinite(peak) ? formatThroughput(peak) : "—"}</strong></div>
+        <div><span>桶峰均值</span><strong>${Number.isFinite(average) ? formatThroughput(average) : "—"}</strong></div>
+        <div><span>采样点</span><strong>${state.networkHistoryLoading ? "读取中" : formatNumber(points.length, 0)}</strong></div>
+      `;
+    }
+    $(".network-peak-meta", modal)?.remove();
+    if (rawPeak && stats) {
+      stats.insertAdjacentHTML(
+        "afterend",
+        `<button class="network-peak-meta" data-action="network-select-peak" title="查看最高峰值对应的节点数据">${icon("zap")}<span>原始采样最高值 · ${escapeHtml(formatDateTime(rawPeak.ts))}</span><strong>定位峰值</strong></button>`,
+      );
+    }
+    const selection = $("#networkHistorySelection", modal);
+    if (selection) {
+      selection.innerHTML = state.networkHistoryLoading && !points.length
+        ? '<div class="network-selection-loading">正在读取历史数据</div>'
+        : networkHistorySelectionHtml(points);
+    }
+    const chartWrap = $(".network-history-chart-wrap", modal);
+    if (chartWrap) {
+      const empty = $(".chart-empty", chartWrap);
+      if (!state.networkHistoryLoading && !points.length) {
+        if (!empty) {
+          chartWrap.insertAdjacentHTML(
+            "beforeend",
+            '<div class="chart-empty">当前时间范围内没有历史数据</div>',
+          );
+        }
+      } else {
+        empty?.remove();
+      }
+    }
+    modal.classList.toggle("is-loading", state.networkHistoryLoading);
+    refreshIcons(modal);
+    return true;
+  }
+
   function renderNetworkHistoryModal() {
-    openModal(networkHistoryModalHtml());
+    if (!patchNetworkHistoryModal()) openModal(networkHistoryModalHtml());
     requestAnimationFrame(drawNetworkDetailChart);
   }
 
@@ -1870,12 +1937,7 @@
     });
   }
 
-  function metricHistoryModalHtml() {
-    const metric = state.metricHistoryMetric;
-    const config = METRIC_HISTORY_CONFIG[metric] || METRIC_HISTORY_CONFIG.cpu;
-    const points = Array.isArray(state.metricHistoryData)
-      ? state.metricHistoryData
-      : [];
+  function metricHistoryStatsHtml(metric, points) {
     const latest = points.at(-1);
     const peak = points.length
       ? Math.max(...points.map((point) => point.value))
@@ -1883,6 +1945,20 @@
     const average = points.length
       ? points.reduce((total, point) => total + point.value, 0) / points.length
       : null;
+    return `
+      <div><span>当前</span><strong>${latest ? metricDisplayValue(metric, latest.value) : "—"}</strong></div>
+      <div><span>最高峰值</span><strong>${Number.isFinite(peak) ? metricDisplayValue(metric, peak) : "—"}</strong></div>
+      <div><span>均值</span><strong>${Number.isFinite(average) ? metricDisplayValue(metric, average) : "—"}</strong></div>
+      <div><span>采样点</span><strong>${state.metricHistoryLoading ? "读取中" : formatNumber(points.length, 0)}</strong></div>
+    `;
+  }
+
+  function metricHistoryModalHtml() {
+    const metric = state.metricHistoryMetric;
+    const config = METRIC_HISTORY_CONFIG[metric] || METRIC_HISTORY_CONFIG.cpu;
+    const points = Array.isArray(state.metricHistoryData)
+      ? state.metricHistoryData
+      : [];
     const ranges = configuredHistoryRanges();
     return `
       <div class="modal wide network-history-modal metric-history-modal">
@@ -1894,18 +1970,20 @@
           <button class="icon-button subtle" data-action="close-modal" title="关闭" aria-label="关闭">${icon("x")}</button>
         </div>
         <div class="modal-body">
-          <div class="history-range-group network-history-ranges" aria-label="${escapeHtml(config.label)}历史时间范围">
-            ${ranges.map((minutes) => `
-              <button class="${Number(state.metricHistoryRange) === Number(minutes) ? "active" : ""}" data-action="metric-history-range" data-minutes="${minutes}">
-                ${Number(minutes) < 60 ? `${minutes} 分钟` : formatHistoryRange(minutes)}
-              </button>
-            `).join("")}
+          <div class="network-history-toolbar">
+            <div class="history-range-group network-history-ranges" aria-label="${escapeHtml(config.label)}历史时间范围">
+              ${ranges.map((minutes) => `
+                <button class="${Number(state.metricHistoryRange) === Number(minutes) ? "active" : ""}" data-action="metric-history-range" data-minutes="${minutes}">
+                  ${Number(minutes) < 60 ? `${minutes} 分钟` : formatHistoryRange(minutes)}
+                </button>
+              `).join("")}
+            </div>
+            <div class="network-history-legend metric-history-legend">
+              <span class="metric" style="color:${config.color}">${escapeHtml(config.label)}</span>
+            </div>
           </div>
           <div class="network-history-stats">
-            <div><span>当前</span><strong>${latest ? metricDisplayValue(metric, latest.value) : "—"}</strong></div>
-            <div><span>峰值</span><strong>${Number.isFinite(peak) ? metricDisplayValue(metric, peak) : "—"}</strong></div>
-            <div><span>均值</span><strong>${Number.isFinite(average) ? metricDisplayValue(metric, average) : "—"}</strong></div>
-            <div><span>采样点</span><strong>${state.metricHistoryLoading ? "读取中" : formatNumber(points.length, 0)}</strong></div>
+            ${metricHistoryStatsHtml(metric, points)}
           </div>
           <div class="network-history-chart-wrap">
             <canvas class="network-history-chart metric-history-chart" data-metric-detail-chart aria-label="${escapeHtml(config.label)}历史趋势"></canvas>
@@ -1918,6 +1996,60 @@
         </div>
       </div>
     `;
+  }
+
+  function patchMetricHistoryModal() {
+    const modal = $(".metric-history-modal");
+    if (!modal) return false;
+    const metric = state.metricHistoryMetric;
+    const config = METRIC_HISTORY_CONFIG[metric] || METRIC_HISTORY_CONFIG.cpu;
+    const points = Array.isArray(state.metricHistoryData)
+      ? state.metricHistoryData
+      : [];
+    const title = $(".modal-head h3", modal);
+    if (title) title.textContent = `${config.label}趋势`;
+    const subtitle = $(".network-history-subtitle", modal);
+    if (subtitle) {
+      subtitle.textContent = `集群节点平均 · ${formatHistoryRange(state.metricHistoryRange)}`;
+    }
+    const ranges = $(".network-history-ranges", modal);
+    if (ranges) {
+      ranges.innerHTML = configuredHistoryRanges().map((minutes) => `
+        <button class="${Number(state.metricHistoryRange) === Number(minutes) ? "active" : ""}" data-action="metric-history-range" data-minutes="${minutes}">
+          ${Number(minutes) < 60 ? `${minutes} 分钟` : formatHistoryRange(minutes)}
+        </button>
+      `).join("");
+    }
+    const legend = $(".metric-history-legend .metric", modal);
+    if (legend) {
+      legend.textContent = config.label;
+      legend.style.color = config.color;
+    }
+    const stats = $(".network-history-stats", modal);
+    if (stats) stats.innerHTML = metricHistoryStatsHtml(metric, points);
+    const selection = $("#metricHistorySelection", modal);
+    if (selection) {
+      selection.innerHTML = state.metricHistoryLoading && !points.length
+        ? '<div class="network-selection-loading">正在读取历史数据</div>'
+        : metricHistorySelectionHtml(points);
+    }
+    const chartWrap = $(".network-history-chart-wrap", modal);
+    if (chartWrap) {
+      const empty = $(".chart-empty", chartWrap);
+      if (!state.metricHistoryLoading && !points.length) {
+        if (!empty) {
+          chartWrap.insertAdjacentHTML(
+            "beforeend",
+            '<div class="chart-empty">当前时间范围内没有历史数据</div>',
+          );
+        }
+      } else {
+        empty?.remove();
+      }
+    }
+    modal.classList.toggle("is-loading", state.metricHistoryLoading);
+    refreshIcons(modal);
+    return true;
   }
 
   function metricHistorySelectionHtml(points) {
@@ -1957,7 +2089,7 @@
   }
 
   function renderMetricHistoryModal() {
-    openModal(metricHistoryModalHtml());
+    if (!patchMetricHistoryModal()) openModal(metricHistoryModalHtml());
     requestAnimationFrame(drawMetricHistoryChart);
   }
 
@@ -2041,9 +2173,11 @@
   async function loadMetricHistory(metric, minutes) {
     const selected = Number(minutes) || Number(settingValue("ui_history_minutes", 30));
     const requestId = ++state.metricHistoryRequestId;
+    const existingModal = Boolean($(".metric-history-modal"));
+    const sameMetric = existingModal && state.metricHistoryMetric === metric;
     state.metricHistoryMetric = metric;
     state.metricHistoryRange = selected;
-    state.metricHistoryData = null;
+    if (!sameMetric) state.metricHistoryData = null;
     state.metricHistorySelectedTs = null;
     state.metricHistoryLoading = true;
     renderMetricHistoryModal();
@@ -2254,10 +2388,13 @@
   async function loadNetworkHistory(minutes) {
     const selected = Number(minutes) || Number(settingValue("ui_history_minutes", 30));
     const requestId = ++state.networkHistoryRequestId;
+    const existingModal = Boolean($(".network-history-modal"));
     state.networkHistoryRange = selected;
-    state.networkHistoryData = null;
-    state.networkHistorySeries = null;
-    state.networkHistoryPeak = null;
+    if (!existingModal) {
+      state.networkHistoryData = null;
+      state.networkHistorySeries = null;
+      state.networkHistoryPeak = null;
+    }
     state.networkHistorySelectedTs = null;
     state.networkHistoryPeakSelected = false;
     state.networkHistoryLoading = true;
@@ -5427,7 +5564,7 @@
   }
 
   function openModal(html) {
-    $("#modalRoot").innerHTML = `<div class="modal-backdrop" data-action="modal-backdrop"><div role="dialog" aria-modal="true">${html}</div></div>`;
+    $("#modalRoot").innerHTML = `<div class="modal-backdrop" data-action="modal-backdrop"><div class="modal-dialog-shell" role="dialog" aria-modal="true">${html}</div></div>`;
     refreshIcons($("#modalRoot"));
     const firstInput = $("input:not([type=hidden]), textarea, select", $("#modalRoot"));
     window.setTimeout(() => firstInput?.focus(), 50);
