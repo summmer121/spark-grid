@@ -94,6 +94,7 @@
     metricHistoryLoading: false,
     metricHistoryRequestId: 0,
     metricHistorySelectedTs: null,
+    metricHistoryPeakSelected: false,
     clusterHistory: null,
     clusterNetworkSeries: null,
     clusterHistoryLoading: false,
@@ -1937,17 +1938,24 @@
     });
   }
 
+  function metricHistoryPeakPoint(points) {
+    if (!points.length) return null;
+    return points.reduce(
+      (peak, point) => point.value >= peak.value ? point : peak,
+      points[0],
+    );
+  }
+
   function metricHistoryStatsHtml(metric, points) {
     const latest = points.at(-1);
-    const peak = points.length
-      ? Math.max(...points.map((point) => point.value))
-      : null;
+    const peakPoint = metricHistoryPeakPoint(points);
+    const peak = peakPoint?.value ?? null;
     const average = points.length
       ? points.reduce((total, point) => total + point.value, 0) / points.length
       : null;
     return `
       <div><span>当前</span><strong>${latest ? metricDisplayValue(metric, latest.value) : "—"}</strong></div>
-      <div><span>最高峰值</span><strong>${Number.isFinite(peak) ? metricDisplayValue(metric, peak) : "—"}</strong></div>
+      <div><span>最高峰值</span><strong title="${peakPoint ? `发生时间 ${escapeHtml(formatDateTime(peakPoint.ts))}` : "聚合曲线最高点"}">${Number.isFinite(peak) ? metricDisplayValue(metric, peak) : "—"}</strong></div>
       <div><span>均值</span><strong>${Number.isFinite(average) ? metricDisplayValue(metric, average) : "—"}</strong></div>
       <div><span>采样点</span><strong>${state.metricHistoryLoading ? "读取中" : formatNumber(points.length, 0)}</strong></div>
     `;
@@ -1959,6 +1967,7 @@
     const points = Array.isArray(state.metricHistoryData)
       ? state.metricHistoryData
       : [];
+    const peakPoint = metricHistoryPeakPoint(points);
     const ranges = configuredHistoryRanges();
     return `
       <div class="modal wide network-history-modal metric-history-modal">
@@ -1985,6 +1994,7 @@
           <div class="network-history-stats">
             ${metricHistoryStatsHtml(metric, points)}
           </div>
+          ${peakPoint ? `<button class="network-peak-meta metric-peak-meta" data-action="metric-select-peak" title="查看最高峰值对应的采样点">${icon("zap")}<span>历史采样最高值 · ${escapeHtml(formatDateTime(peakPoint.ts))}</span><strong>定位峰值</strong></button>` : ""}
           <div class="network-history-chart-wrap">
             <canvas class="network-history-chart metric-history-chart" data-metric-detail-chart aria-label="${escapeHtml(config.label)}历史趋势"></canvas>
             <div class="network-history-tooltip" data-metric-detail-tooltip hidden></div>
@@ -2006,6 +2016,7 @@
     const points = Array.isArray(state.metricHistoryData)
       ? state.metricHistoryData
       : [];
+    const peakPoint = metricHistoryPeakPoint(points);
     const title = $(".modal-head h3", modal);
     if (title) title.textContent = `${config.label}趋势`;
     const subtitle = $(".network-history-subtitle", modal);
@@ -2027,6 +2038,13 @@
     }
     const stats = $(".network-history-stats", modal);
     if (stats) stats.innerHTML = metricHistoryStatsHtml(metric, points);
+    $(".metric-peak-meta", modal)?.remove();
+    if (peakPoint && stats) {
+      stats.insertAdjacentHTML(
+        "afterend",
+        `<button class="network-peak-meta metric-peak-meta" data-action="metric-select-peak" title="查看最高峰值对应的采样点">${icon("zap")}<span>历史采样最高值 · ${escapeHtml(formatDateTime(peakPoint.ts))}</span><strong>定位峰值</strong></button>`,
+      );
+    }
     const selection = $("#metricHistorySelection", modal);
     if (selection) {
       selection.innerHTML = state.metricHistoryLoading && !points.length
@@ -2064,23 +2082,28 @@
     const rawSelectedTs = state.metricHistorySelectedTs;
     const selectedTs =
       rawSelectedTs == null ? Number.NaN : Number(rawSelectedTs);
-    const point = Number.isFinite(selectedTs)
-      ? points.reduce(
-          (nearest, item) =>
-            Math.abs(item.ts - selectedTs) < Math.abs(nearest.ts - selectedTs)
-              ? item
-              : nearest,
-          points[0],
-        )
-      : points.at(-1);
+    const peakPoint = metricHistoryPeakPoint(points);
+    const peakSelected = Boolean(state.metricHistoryPeakSelected && peakPoint);
+    const point = peakSelected
+      ? peakPoint
+      : Number.isFinite(selectedTs)
+        ? points.reduce(
+            (nearest, item) =>
+              Math.abs(item.ts - selectedTs) < Math.abs(nearest.ts - selectedTs)
+                ? item
+                : nearest,
+            points[0],
+          )
+        : points.at(-1);
     const metric = state.metricHistoryMetric;
     const config = METRIC_HISTORY_CONFIG[metric] || METRIC_HISTORY_CONFIG.cpu;
     return `
       <div class="network-selection-head metric-selection-head">
         <div>
-          <span>${Number.isFinite(selectedTs) ? "选中采样点" : "最新采样点"}</span>
+          <span>${peakSelected ? "最高峰值时刻" : Number.isFinite(selectedTs) ? "选中采样点" : "最新采样点"}</span>
           <strong>${escapeHtml(formatDateTime(point.ts))}</strong>
         </div>
+        ${peakSelected ? `<span class="network-selection-badge">${icon("zap")} 峰值采样</span>` : ""}
         <div class="network-selection-values">
           <span>${escapeHtml(config.label)} <strong>${metricDisplayValue(metric, point.value)}</strong></span>
         </div>
@@ -2104,8 +2127,11 @@
     const rawSelectedTs = state.metricHistorySelectedTs;
     const selectedTs =
       rawSelectedTs == null ? Number.NaN : Number(rawSelectedTs);
+    const peakPoint = metricHistoryPeakPoint(points);
     let selectedIndex = null;
-    if (points.length && Number.isFinite(selectedTs)) {
+    if (peakPoint && state.metricHistoryPeakSelected) {
+      selectedIndex = points.findIndex((point) => point.ts === peakPoint.ts);
+    } else if (points.length && Number.isFinite(selectedTs)) {
       selectedIndex = points.reduce(
         (nearest, point, index) =>
           Math.abs(point.ts - selectedTs) <
@@ -2117,7 +2143,11 @@
     }
     const max =
       config.max ||
-      Math.max(1, ...points.map((point) => point.value)) * 1.15;
+      Math.max(
+        1,
+        ...points.map((point) => point.value),
+        Number(peakPoint?.value) || 0,
+      ) * 1.15;
     const render = (markerIndex = selectedIndex) => {
       drawSeriesCanvas(
         canvas,
@@ -2131,6 +2161,16 @@
         ],
         { grid: true, padding: 15, max, markerIndex },
       );
+      if (peakPoint) {
+        drawHistoryPeakMarker(
+          canvas,
+          points,
+          peakPoint,
+          max,
+          Number(peakPoint.value),
+          `PEAK ${metricDisplayValue(metric, peakPoint.value)}`,
+        );
+      }
     };
     render();
     const tooltip = $("[data-metric-detail-tooltip]");
@@ -2143,10 +2183,15 @@
       );
       const index = Math.round(ratio * (points.length - 1));
       const point = points[index];
-      render(index);
+      const peakX = networkPeakCanvasX(points, peakPoint, bounds.width);
+      const nearPeak = peakPoint && Math.abs(event.clientX - bounds.left - peakX) <= 14;
+      const peakIndex = peakPoint
+        ? points.findIndex((item) => item.ts === peakPoint.ts)
+        : -1;
+      render(nearPeak ? peakIndex : index);
       tooltip.innerHTML = `
-        <strong>${escapeHtml(formatDateTime(point.ts))}</strong>
-        <span>${escapeHtml(config.label)} ${metricDisplayValue(metric, point.value)}</span>
+        <strong>${escapeHtml(formatDateTime(nearPeak ? peakPoint.ts : point.ts))}</strong>
+        <span>${nearPeak ? "最高峰值" : escapeHtml(config.label)} ${metricDisplayValue(metric, nearPeak ? peakPoint.value : point.value)}</span>
       `;
       tooltip.style.left = `${Math.min(bounds.width - 156, Math.max(8, event.clientX - bounds.left + 12))}px`;
       tooltip.style.top = `${Math.max(8, event.clientY - bounds.top - 54)}px`;
@@ -2163,11 +2208,36 @@
         Math.min(1, (event.clientX - bounds.left) / bounds.width),
       );
       const index = Math.round(ratio * (points.length - 1));
-      state.metricHistorySelectedTs = points[index].ts;
+      const peakX = networkPeakCanvasX(points, peakPoint, bounds.width);
+      const nearPeak = peakPoint && Math.abs(event.clientX - bounds.left - peakX) <= 14;
+      state.metricHistorySelectedTs = nearPeak ? peakPoint.ts : points[index].ts;
+      state.metricHistoryPeakSelected = Boolean(nearPeak);
       const selection = $("#metricHistorySelection");
-      if (selection) selection.innerHTML = metricHistorySelectionHtml(points);
-      render(index);
+      if (selection) {
+        selection.innerHTML = metricHistorySelectionHtml(points);
+        refreshIcons(selection);
+      }
+      const peakIndex = nearPeak
+        ? points.findIndex((item) => item.ts === peakPoint.ts)
+        : index;
+      render(peakIndex);
     };
+  }
+
+  function selectMetricPeak() {
+    const points = Array.isArray(state.metricHistoryData)
+      ? state.metricHistoryData
+      : [];
+    const peakPoint = metricHistoryPeakPoint(points);
+    if (!peakPoint) return;
+    state.metricHistoryPeakSelected = true;
+    state.metricHistorySelectedTs = peakPoint.ts;
+    const selection = $("#metricHistorySelection");
+    if (selection) {
+      selection.innerHTML = metricHistorySelectionHtml(points);
+      refreshIcons(selection);
+    }
+    drawMetricHistoryChart();
   }
 
   async function loadMetricHistory(metric, minutes) {
@@ -2179,6 +2249,7 @@
     state.metricHistoryRange = selected;
     if (!sameMetric) state.metricHistoryData = null;
     state.metricHistorySelectedTs = null;
+    state.metricHistoryPeakSelected = false;
     state.metricHistoryLoading = true;
     renderMetricHistoryModal();
     try {
@@ -2239,8 +2310,8 @@
     return Math.max(0, Math.min(1, (peakPoint.ts - first) / span)) * width;
   }
 
-  function drawNetworkPeakMarker(canvas, points, peakPoint, max) {
-    if (!canvas || !points.length || !peakPoint) return;
+  function drawHistoryPeakMarker(canvas, points, peakPoint, max, value, label) {
+    if (!canvas || !points.length || !peakPoint || !Number.isFinite(value)) return;
     const rect = canvas.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -2249,7 +2320,7 @@
     const padding = 15;
     const x = networkPeakCanvasX(points, peakPoint, rect.width);
     if (!Number.isFinite(x)) return;
-    const normalized = Math.max(0, Math.min(max, peakPoint.total)) / max;
+    const normalized = Math.max(0, Math.min(max, value)) / max;
     const y = rect.height - padding - normalized * (rect.height - padding * 2);
     context.save();
     context.setLineDash([4, 4]);
@@ -2269,7 +2340,6 @@
     context.strokeStyle = "rgba(241,185,76,0.45)";
     context.lineWidth = 1;
     context.stroke();
-    const label = `PEAK ${formatThroughput(peakPoint.total)}`;
     context.font = '9px Consolas, monospace';
     const labelWidth = context.measureText(label).width + 12;
     const labelX = Math.max(4, Math.min(rect.width - labelWidth - 4, x + 9));
@@ -2281,6 +2351,18 @@
     context.fillStyle = "#f1d089";
     context.textBaseline = "middle";
     context.fillText(label, labelX + 6, labelY + 9);
+  }
+
+  function drawNetworkPeakMarker(canvas, points, peakPoint, max) {
+    if (!peakPoint) return;
+    drawHistoryPeakMarker(
+      canvas,
+      points,
+      peakPoint,
+      max,
+      Number(peakPoint.total) || 0,
+      `PEAK ${formatThroughput(peakPoint.total)}`,
+    );
   }
 
   function drawNetworkDetailChart() {
@@ -5891,6 +5973,8 @@
           );
         } else if (action === "network-select-peak") {
           selectNetworkPeak();
+        } else if (action === "metric-select-peak") {
+          selectMetricPeak();
         } else if (action === "scan-network" || action === "scan-network-inline") {
           await openScanModal();
         } else if (action === "refresh-discovery") {
