@@ -7,6 +7,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+import uuid
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
@@ -15,8 +16,14 @@ MAX_PROMPT_CHARS = 4000
 MAX_NEGATIVE_PROMPT_CHARS = 4000
 MAX_IMAGES = 4
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+MAX_EDIT_IMAGES = 4
+MAX_EDIT_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_EDIT_IMAGE_TOTAL_BYTES = 24 * 1024 * 1024
 SIZE_RE = re.compile(r"^(\d{3,4})x(\d{3,4})$")
 AIGC_TIMEOUT_SECONDS = 300.0
+DATA_IMAGE_RE = re.compile(
+    r"^data:(image/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$"
+)
 
 
 class AigcError(RuntimeError):
@@ -105,6 +112,72 @@ class ModelAIGC:
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise AigcError(f"无法连接图片服务: {exc}") from exc
+
+    @staticmethod
+    def _request_multipart(
+        endpoint: str,
+        path: str,
+        fields: dict[str, Any],
+        files: list[tuple[str, str, bytes]],
+        api_key: str,
+    ):
+        boundary = f"----SparkGrid{uuid.uuid4().hex}"
+        chunks: list[bytes] = []
+        for name, value in fields.items():
+            if value is None:
+                continue
+            chunks.extend(
+                [
+                    f"--{boundary}\r\n".encode(),
+                    f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode(),
+                    str(value).encode("utf-8"),
+                    b"\r\n",
+                ]
+            )
+        for index, (mime_type, original_name, binary) in enumerate(files, start=1):
+            extension = {
+                "image/png": "png",
+                "image/jpeg": "jpg",
+                "image/webp": "webp",
+            }.get(mime_type, "png")
+            safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", original_name or "")
+            if not safe_name:
+                safe_name = f"reference-{index}.{extension}"
+            chunks.extend(
+                [
+                    f"--{boundary}\r\n".encode(),
+                    (
+                        f'Content-Disposition: form-data; name="image"; '
+                        f'filename="{safe_name}"\r\n'
+                    ).encode(),
+                    f"Content-Type: {mime_type}\r\n\r\n".encode(),
+                    binary,
+                    b"\r\n",
+                ]
+            )
+        chunks.append(f"--{boundary}--\r\n".encode())
+        body = b"".join(chunks)
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        request = urllib.request.Request(
+            endpoint + path,
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            return urllib.request.urlopen(request, timeout=AIGC_TIMEOUT_SECONDS)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(800).decode("utf-8", "replace")
+            raise AigcError(
+                f"图片编辑服务返回 {exc.code}: {detail[:400]}"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise AigcError(f"无法连接图片编辑服务: {exc}") from exc
 
     def info(
         self,
@@ -240,6 +313,69 @@ class ModelAIGC:
             payload,
             key,
         )
+        return self._parse_response(response, payload, started, endpoint)
+
+    @staticmethod
+    def _parse_edit_images(values: Any) -> list[tuple[str, str, bytes]]:
+        if not isinstance(values, list) or not values:
+            raise AigcError("图片编辑至少需要上传一张参考图")
+        if len(values) > MAX_EDIT_IMAGES:
+            raise AigcError(f"最多上传 {MAX_EDIT_IMAGES} 张参考图")
+        images: list[tuple[str, str, bytes]] = []
+        total = 0
+        for index, value in enumerate(values, start=1):
+            if not isinstance(value, dict):
+                continue
+            data_url = str(value.get("data_url") or "").strip()
+            match = DATA_IMAGE_RE.fullmatch(data_url)
+            if not match:
+                raise AigcError(f"第 {index} 张参考图格式无效")
+            mime_type, encoded = match.groups()
+            try:
+                binary = base64.b64decode(encoded, validate=True)
+            except (ValueError, TypeError, binascii.Error) as exc:
+                raise AigcError(f"第 {index} 张参考图 Base64 无效") from exc
+            if len(binary) > MAX_EDIT_IMAGE_BYTES:
+                raise AigcError(f"第 {index} 张参考图不能超过 8 MB")
+            total += len(binary)
+            if total > MAX_EDIT_IMAGE_TOTAL_BYTES:
+                raise AigcError("参考图总大小不能超过 24 MB")
+            images.append(
+                (mime_type, str(value.get("name") or f"reference-{index}"), binary)
+            )
+        if not images:
+            raise AigcError("没有有效的参考图")
+        return images
+
+    def generate_edit(
+        self,
+        body: dict[str, Any],
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        endpoint = self.normalize_endpoint(body.get("endpoint"))
+        key = self._api_key(api_key or body.get("api_key"))
+        payload = self._build_payload(body)
+        files = self._parse_edit_images(body.get("images"))
+        started = time.perf_counter()
+        response = self._request_multipart(
+            endpoint,
+            "/images/edits",
+            payload,
+            files,
+            key,
+        )
+        result = self._parse_response(response, payload, started, endpoint)
+        result["mode"] = "edit"
+        result["reference_count"] = len(files)
+        return result
+
+    @staticmethod
+    def _parse_response(
+        response: Any,
+        payload: dict[str, Any],
+        started: float,
+        endpoint: str,
+    ) -> dict[str, Any]:
         try:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
         finally:
@@ -250,7 +386,6 @@ class ModelAIGC:
             result = json.loads(raw.decode("utf-8", "replace") or "{}")
         except ValueError as exc:
             raise AigcError("模型返回了无效的图片响应") from exc
-
         images: list[dict[str, Any]] = []
         for item in result.get("data") or []:
             if not isinstance(item, dict):
@@ -278,6 +413,7 @@ class ModelAIGC:
             "created": result.get("created"),
             "endpoint": endpoint,
             "model": payload.get("model", ""),
+            "mode": "generate",
             "images": images,
             "metrics": {
                 "count": len(images),

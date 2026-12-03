@@ -35,6 +35,7 @@
       endpoint: "",
       apiKey: "",
       connecting: false,
+      mode: "generate",
       prompt: "",
       negativePrompt: "",
       model: "",
@@ -50,6 +51,7 @@
       images: [],
       tasks: [],
       activeTaskId: null,
+      references: [],
       lastError: "",
       metrics: null,
     },
@@ -601,6 +603,29 @@
         localStorage.getItem("spark-grid-aigc-endpoint") || "";
     } catch (_error) {
       state.aigc.endpoint = "";
+    }
+    try {
+      const saved = JSON.parse(
+        localStorage.getItem("spark-grid-aigc-settings") || "{}",
+      );
+      if (saved && typeof saved === "object") {
+        if (["generate", "edit"].includes(saved.mode)) state.aigc.mode = saved.mode;
+        if (typeof saved.model === "string") state.aigc.model = saved.model;
+        if (typeof saved.ratio === "string") state.aigc.ratio = saved.ratio;
+        if (["512", "1024", "1328"].includes(String(saved.quality))) {
+          state.aigc.quality = String(saved.quality);
+        }
+        if (Number(saved.count) >= 1 && Number(saved.count) <= 4) {
+          state.aigc.count = Number(saved.count);
+        }
+        state.aigc.steps = String(saved.steps || "");
+        state.aigc.seed = String(saved.seed || "");
+        if (["1", "3", "5", "7"].includes(String(saved.style_level))) {
+          state.aigc.styleLevel = String(saved.style_level);
+        }
+      }
+    } catch (_error) {
+      // Invalid saved settings are ignored.
     }
     try {
       const bootstrap = await api("/api/bootstrap");
@@ -3335,14 +3360,14 @@
       return `
         <article class="aigc-task-card ${active ? "active" : ""}">
           <div class="aigc-task-top">
-            <span class="aigc-task-status">成功</span>
+            <span><em class="aigc-task-status">成功</em><em class="aigc-task-mode">${task.mode === "edit" ? "图片编辑" : "文生图"}</em></span>
             <span>${escapeHtml(formatDateTime(task.created_at))}</span>
           </div>
           <div class="aigc-task-body">
             ${source ? `<img src="${source}" alt="">` : ""}
             <div>
               <strong>${escapeHtml(task.prompt)}</strong>
-              <span>${escapeHtml(task.size)} · ${task.images.length} 张 · ${(Number(task.metrics?.total_ms) / 1000).toFixed(2)} s</span>
+              <span>${escapeHtml(task.size)} · ${task.images.length} 张${task.mode === "edit" ? ` · ${task.reference_count || 0} 张参考图` : ""} · ${(Number(task.metrics?.total_ms) / 1000).toFixed(2)} s</span>
             </div>
           </div>
           <div class="aigc-task-actions">
@@ -3368,6 +3393,63 @@
     if (summary) {
       summary.textContent = `${size} · ${state.aigc.count} 张 · ${state.aigc.model || "默认模型"}`;
     }
+  }
+
+  function saveAigcPreferences() {
+    try {
+      localStorage.setItem(
+        "spark-grid-aigc-settings",
+        JSON.stringify({
+          mode: state.aigc.mode,
+          model: state.aigc.model,
+          ratio: state.aigc.ratio,
+          quality: state.aigc.quality,
+          count: state.aigc.count,
+          steps: state.aigc.steps,
+          seed: state.aigc.seed,
+          style_level: state.aigc.styleLevel,
+        }),
+      );
+    } catch (_error) {
+      // Remembering settings is optional.
+    }
+  }
+
+  async function addAigcReferenceFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const available = Math.max(0, 4 - state.aigc.references.length);
+    if (!available) {
+      showToast("最多添加 4 张参考图", "error");
+      return;
+    }
+    for (const file of files.slice(0, available)) {
+      if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+        showToast(`${file.name} 不是支持的图片格式`, "error");
+        continue;
+      }
+      if (file.size > 8 * 1024 * 1024) {
+        showToast(`${file.name} 超过 8 MB`, "error");
+        continue;
+      }
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(reader.error || new Error("读取图片失败"));
+        reader.readAsDataURL(file);
+      }).catch((error) => {
+        showToast(error.message || "读取图片失败", "error");
+        return "";
+      });
+      if (dataUrl) {
+        state.aigc.references.push({
+          name: file.name,
+          size: file.size,
+          data_url: dataUrl,
+        });
+      }
+    }
+    renderAigc();
   }
 
   function renderAigc() {
@@ -3464,15 +3546,34 @@
         </aside>
         <section class="aigc-workarea">
           <div class="aigc-mode-line">
-            <span class="active">${icon("image")}文生图</span>
-            <small>生成类似风格或类型图像 · 不包含翻译功能</small>
+            <div class="aigc-mode-tabs">
+              <button type="button" class="${state.aigc.mode === "generate" ? "active" : ""}" data-action="aigc-mode" data-mode="generate">${icon("image")}文生图</button>
+              <button type="button" class="${state.aigc.mode === "edit" ? "active" : ""}" data-action="aigc-mode" data-mode="edit">${icon("image-up")}图片编辑</button>
+            </div>
+            <small>${state.aigc.mode === "edit" ? "上传 1–4 张参考图并使用提示词编辑或融合 · 不包含翻译功能" : "根据提示词生成图片 · 不包含翻译功能"}</small>
+          </div>
+          <div class="aigc-reference-zone" ${state.aigc.mode === "edit" ? "" : "hidden"}>
+            <input type="file" id="aigcReferenceInput" accept="image/png,image/jpeg,image/webp" multiple hidden>
+            <button class="aigc-reference-add" type="button" data-action="aigc-add-reference">
+              ${icon("image-plus")}
+              <span>添加参考图</span>
+              <small>PNG / JPG / WEBP · 最多 4 张</small>
+            </button>
+            <div class="aigc-reference-list">
+              ${(state.aigc.references || []).map((reference, index) => `
+                <figure>
+                  <img src="${reference.data_url}" alt="参考图 ${index + 1}">
+                  <figcaption>${escapeHtml(reference.name)}<button type="button" data-action="aigc-remove-reference" data-index="${index}" title="移除">×</button></figcaption>
+                </figure>
+              `).join("")}
+            </div>
           </div>
           <div class="aigc-compose">
             <div class="aigc-compose-head">
-              <strong>提示词</strong>
-              <small>PROMPT</small>
+              <strong>${state.aigc.mode === "edit" ? "编辑指令" : "提示词"}</strong>
+              <small>${state.aigc.mode === "edit" ? "EDIT PROMPT" : "PROMPT"}</small>
             </div>
-            <textarea id="aigcPrompt" name="prompt" rows="5" maxlength="4000" placeholder="例如：a futuristic city at night, cinematic lighting, ultra detailed">${escapeHtml(state.aigc.prompt)}</textarea>
+            <textarea id="aigcPrompt" name="prompt" rows="5" maxlength="4000" placeholder="${state.aigc.mode === "edit" ? "例如：Convert this image to watercolor style" : "例如：a futuristic city at night, cinematic lighting, ultra detailed"}">${escapeHtml(state.aigc.prompt)}</textarea>
             <div class="aigc-compose-head negative">
               <strong>忽略元素</strong>
               <small>NEGATIVE PROMPT · 可选</small>
@@ -3568,8 +3669,12 @@
     const data = new FormData(form);
     const prompt = String(data.get("prompt") || "").trim();
     if (!prompt) {
-      showToast("请输入图片提示词", "error");
+      showToast(state.aigc.mode === "edit" ? "请输入编辑指令" : "请输入图片提示词", "error");
       $("#aigcPrompt")?.focus();
+      return;
+    }
+    if (state.aigc.mode === "edit" && !state.aigc.references.length) {
+      showToast("请先添加至少一张参考图", "error");
       return;
     }
     state.aigc.endpoint = String(data.get("endpoint") || "").trim();
@@ -3598,6 +3703,7 @@
     state.aigc.styleLevel = String(data.get("style_level") || "3");
     state.aigc.guidance = state.aigc.styleLevel;
     state.aigc.seed = String(data.get("seed") || "").trim();
+    saveAigcPreferences();
     state.aigc.busy = true;
     state.aigc.lastError = "";
     state.aigc.images = [];
@@ -3606,6 +3712,7 @@
       const result = await api("/api/model/aigc", {
         method: "POST",
         body: {
+          mode: state.aigc.mode,
           endpoint: state.aigc.endpoint,
           prompt: state.aigc.prompt,
           negative_prompt: state.aigc.negativePrompt,
@@ -3616,6 +3723,12 @@
           guidance_scale: state.aigc.guidance,
           seed: state.aigc.seed,
           api_key: state.aigc.apiKey || undefined,
+          images: state.aigc.mode === "edit"
+            ? state.aigc.references.map((reference) => ({
+                name: reference.name,
+                data_url: reference.data_url,
+              }))
+            : undefined,
         },
       });
       state.aigc.images = result.images || [];
@@ -3623,11 +3736,13 @@
       const task = {
         id: Date.now(),
         created_at: Math.floor(Date.now() / 1000),
+        mode: state.aigc.mode,
         prompt: state.aigc.prompt,
         negative_prompt: state.aigc.negativePrompt,
         model: state.aigc.model,
         size: state.aigc.size,
         count: state.aigc.count,
+        reference_count: state.aigc.mode === "edit" ? state.aigc.references.length : 0,
         images: state.aigc.images,
         metrics: state.aigc.metrics,
       };
@@ -5280,6 +5395,15 @@
           await sendChat();
         } else if (action === "aigc-connect") {
           await loadAigcInfo();
+        } else if (action === "aigc-mode") {
+          state.aigc.mode = actionElement.dataset.mode === "edit" ? "edit" : "generate";
+          saveAigcPreferences();
+          renderAigc();
+        } else if (action === "aigc-add-reference") {
+          $("#aigcReferenceInput")?.click();
+        } else if (action === "aigc-remove-reference") {
+          state.aigc.references.splice(Number(actionElement.dataset.index), 1);
+          renderAigc();
         } else if (action === "aigc-refresh") {
           renderAigc();
         } else if (action === "aigc-suggestion") {
@@ -5292,6 +5416,8 @@
           );
           if (task) {
             state.aigc.activeTaskId = task.id;
+            state.aigc.mode = task.mode === "edit" ? "edit" : "generate";
+            state.aigc.prompt = task.prompt || state.aigc.prompt;
             state.aigc.images = task.images || [];
             state.aigc.metrics = task.metrics || null;
             renderAigc();
@@ -5368,7 +5494,10 @@
 
     document.addEventListener("change", async (event) => {
       const target = event.target;
-      if (target.closest("#aigcForm")) {
+      if (target.id === "aigcReferenceInput") {
+        await addAigcReferenceFiles(target.files);
+        target.value = "";
+      } else if (target.closest("#aigcForm")) {
         if (target.name === "ratio") state.aigc.ratio = target.value;
         else if (target.name === "quality") state.aigc.quality = target.value;
         else if (target.name === "count") state.aigc.count = Number(target.value) || 1;
@@ -5377,6 +5506,7 @@
         if (["ratio", "quality", "count", "model"].includes(target.name)) {
           patchAigcSizeSummary();
         }
+        saveAigcPreferences();
       } else if (target.matches("[data-select-node]")) {
         const id = Number(target.dataset.selectNode);
         if (target.checked) state.selectedNodes.add(id);
@@ -5578,6 +5708,7 @@
     state.aigc.images = [];
     state.aigc.tasks = [];
     state.aigc.activeTaskId = null;
+    state.aigc.references = [];
     state.aigc.metrics = null;
     state.aigc.lastError = "";
     state.clusterHistory = null;

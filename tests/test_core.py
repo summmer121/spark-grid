@@ -1082,7 +1082,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.3.1")
+        self.assertEqual(info["version"], "0.4.0")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)
@@ -1248,6 +1248,48 @@ class HttpIntegrationTests(unittest.TestCase):
                 b"custom-aigc-key",
                 database_file.read_bytes(),
             )
+
+    def test_aigc_edit_dispatches_multipart_request(self) -> None:
+        self.login()
+        image = {
+            "b64_json": "iVBORw0KGgo=",
+            "mime_type": "image/png",
+            "bytes": 8,
+            "revised_prompt": "",
+        }
+        with patch.object(
+            self.application.model_aigc,
+            "generate_edit",
+            return_value={
+                "ok": True,
+                "endpoint": "http://192.0.2.60:9000/v1",
+                "model": "Qwen-Image-Edit",
+                "images": [image],
+                "mode": "edit",
+                "metrics": {"count": 1, "size": "1024x1024", "total_ms": 2200},
+            },
+        ) as edit:
+            status, payload = self.request(
+                "/api/model/aigc",
+                "POST",
+                {
+                    "mode": "edit",
+                    "endpoint": "http://192.0.2.60:9000/v1",
+                    "api_key": "custom-aigc-key",
+                    "prompt": "Convert to watercolor",
+                    "size": "1024x1024",
+                    "n": 1,
+                    "images": [
+                        {
+                            "name": "reference.png",
+                            "data_url": "data:image/png;base64,iVBORw0KGgo=",
+                        }
+                    ],
+                },
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["mode"], "edit")
+        self.assertEqual(edit.call_args.args[0]["prompt"], "Convert to watercolor")
 
     def test_password_auth_for_scan_bulk_add_and_edit(self) -> None:
         self.login()
@@ -1518,6 +1560,57 @@ class ModelAIGCValidationTests(unittest.TestCase):
             self.aigc._build_payload({"prompt": "x", "size": "4096x4096"})
         with self.assertRaises(AigcError):
             self.aigc._build_payload({"prompt": "x", "n": 9})
+
+    def test_image_edit_uses_multipart_endpoint(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"reference"
+        encoded = base64.b64encode(png).decode()
+        result_png = base64.b64encode(
+            b"\x89PNG\r\n\x1a\n" + b"result"
+        ).decode()
+
+        class FakeResponse:
+            def read(self, _limit):
+                return json.dumps(
+                    {"created": 1, "data": [{"b64_json": result_png}]}
+                ).encode()
+
+            def close(self):
+                return None
+
+        with patch(
+            "app.model_aigc.urllib.request.urlopen",
+            return_value=FakeResponse(),
+        ) as urlopen:
+            result = self.aigc.generate_edit(
+                {
+                    "endpoint": "http://192.0.2.50:8000/v1",
+                    "prompt": "Convert to watercolor",
+                    "size": "1024x1024",
+                    "n": 1,
+                    "images": [
+                        {
+                            "name": "reference.png",
+                            "data_url": f"data:image/png;base64,{encoded}",
+                        }
+                    ],
+                },
+                api_key="custom-edit-key",
+            )
+
+        request = urlopen.call_args.args[0]
+        self.assertEqual(
+            request.full_url,
+            "http://192.0.2.50:8000/v1/images/edits",
+        )
+        self.assertTrue(
+            request.get_header("Content-type").startswith(
+                "multipart/form-data; boundary="
+            )
+        )
+        self.assertIn(b'name="image"', request.data)
+        self.assertIn(b"Convert to watercolor", request.data)
+        self.assertEqual(result["mode"], "edit")
+        self.assertEqual(result["reference_count"], 1)
 
 
 class ModelChatValidationTests(unittest.TestCase):

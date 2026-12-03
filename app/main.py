@@ -1159,10 +1159,16 @@ class SparkGridHandler(BaseHTTPRequestHandler):
         self._json(result)
 
     def _model_aigc(self, user: dict[str, Any]) -> None:
-        payload = self._read_json(max_bytes=1_000_000)
+        payload = self._read_json(max_bytes=40_000_000)
         api_key = str(payload.pop("api_key", "") or "").strip() or None
         try:
-            result = self.app.model_aigc.generate(payload, api_key=api_key)
+            if str(payload.get("mode") or "generate") == "edit":
+                result = self.app.model_aigc.generate_edit(
+                    payload,
+                    api_key=api_key,
+                )
+            else:
+                result = self.app.model_aigc.generate(payload, api_key=api_key)
         except AigcError as exc:
             self._error(502, str(exc))
             return
