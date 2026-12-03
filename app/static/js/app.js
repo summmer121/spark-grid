@@ -3418,6 +3418,7 @@
   async function addAigcReferenceFiles(fileList) {
     const files = Array.from(fileList || []);
     if (!files.length) return;
+    const beforeCount = state.aigc.references.length;
     const available = Math.max(0, 4 - state.aigc.references.length);
     if (!available) {
       showToast("最多添加 4 张参考图", "error");
@@ -3450,6 +3451,8 @@
       }
     }
     renderAigc();
+    const added = state.aigc.references.length - beforeCount;
+    if (added > 0) showToast(`已添加 ${added} 张参考图`, "success");
   }
 
   function renderAigc() {
@@ -3557,7 +3560,7 @@
             <button class="aigc-reference-add" type="button" data-action="aigc-add-reference">
               ${icon("image-plus")}
               <span>添加参考图</span>
-              <small>PNG / JPG / WEBP · 最多 4 张</small>
+              <small>PNG / JPG / WEBP · 最多 4 张 · 支持 Ctrl+V 粘贴</small>
             </button>
             <div class="aigc-reference-list">
               ${(state.aigc.references || []).map((reference, index) => `
@@ -5598,6 +5601,32 @@
     });
 
     document.addEventListener("paste", async (event) => {
+      if (state.view === "aigc") {
+        const items = Array.from(event.clipboardData?.items || []);
+        const imageItems = items.filter(
+          (item) => item.kind === "file" && item.type.startsWith("image/"),
+        );
+        if (!imageItems.length) return;
+        event.preventDefault();
+        const files = imageItems
+          .map((item, index) => {
+            const file = item.getAsFile();
+            if (!file) return null;
+            const ext = (file.type.split("/")[1] || "png").replace("jpeg", "jpg");
+            return new File(
+              [file],
+              `paste-aigc-${Date.now()}-${index}.${ext}`,
+              { type: file.type },
+            );
+          })
+          .filter(Boolean);
+        if (files.length) {
+          state.aigc.mode = "edit";
+          saveAigcPreferences();
+          await addAigcReferenceFiles(files);
+        }
+        return;
+      }
       if (state.view !== "chat" || event.target?.id !== "chatInput") return;
       const items = Array.from(event.clipboardData?.items || []);
       const imageItems = items.filter(
