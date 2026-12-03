@@ -224,7 +224,7 @@ def load_settings() -> Settings:
         session_ttl_hours=max(1, _env_int("SPARK_SESSION_TTL_HOURS", 12)),
         cookie_secure=_env_bool("SPARK_COOKIE_SECURE", False),
         history_points=max(30, _env_int("SPARK_HISTORY_POINTS", 120)),
-        history_retention_hours=max(1, _env_int("SPARK_HISTORY_RETENTION_HOURS", 24)),
+        history_retention_hours=max(1, _env_int("SPARK_HISTORY_RETENTION_HOURS", 192)),
         ssh_strict_host_key_checking=_ssh_host_key_policy(),
         credential_key_path=credential_key_path,
         database_path=database_path,

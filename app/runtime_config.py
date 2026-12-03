@@ -33,6 +33,10 @@ CONFIG_GROUPS = [
     ("security", "安全与会话", "管理员会话和登录失败限制。"),
 ]
 
+DEFAULT_UI_HISTORY_RANGES = [5, 30, 60, 360, 1440, 4320, 10080]
+LEGACY_UI_HISTORY_RANGES = [5, 30, 60, 360, 1440]
+DEFAULT_HISTORY_RETENTION_HOURS = 192
+
 
 @dataclass(frozen=True)
 class ConfigField:
@@ -752,7 +756,7 @@ def _config_fields(settings: Settings) -> tuple[ConfigField, ...]:
         ),
         ConfigField(
             "ui_history_minutes", "页面历史窗口", "总览和节点卡片默认展示的历史时长。",
-            "interface", "int", _env_int("SPARK_UI_HISTORY_MINUTES", 30), 5, 1440, "分钟"
+            "interface", "int", _env_int("SPARK_UI_HISTORY_MINUTES", 30), 5, 10080, "分钟"
         ),
         ConfigField(
             "ui_history_points", "页面历史点数", "集群历史曲线最大返回点数。",
@@ -761,7 +765,13 @@ def _config_fields(settings: Settings) -> tuple[ConfigField, ...]:
         ConfigField(
             "ui_history_ranges", "历史范围选项", "详情抽屉可选的历史分钟数，用逗号分隔。",
             "interface", "list_int",
-            _env_list("SPARK_UI_HISTORY_RANGES", "5,30,60,360,1440"), 5, 1440, "分钟"
+            _env_list(
+                "SPARK_UI_HISTORY_RANGES",
+                ",".join(str(value) for value in DEFAULT_UI_HISTORY_RANGES),
+            ),
+            5,
+            10080,
+            "分钟",
         ),
         ConfigField(
             "ui_cluster_history_refresh_seconds", "集群历史刷新", "总览集群历史曲线的刷新周期。",
@@ -885,6 +895,16 @@ class RuntimeConfig:
                 result[field.key] = self._normalize(field, stored[field.key])
             except ValueError:
                 result[field.key] = field.default
+        if stored.get("ui_history_ranges") == LEGACY_UI_HISTORY_RANGES:
+            result["ui_history_ranges"] = list(DEFAULT_UI_HISTORY_RANGES)
+            if int(result["history_retention_hours"]) < 168:
+                result["history_retention_hours"] = DEFAULT_HISTORY_RETENTION_HOURS
+            self.db.update_settings(
+                {
+                    "ui_history_ranges": result["ui_history_ranges"],
+                    "history_retention_hours": result["history_retention_hours"],
+                }
+            )
         return result
 
     def _validate_related(self, values: dict[str, TypedValue]) -> None:

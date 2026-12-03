@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS metrics_history (
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_node_ts
     ON metrics_history(node_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_metrics_ts
+    ON metrics_history(ts DESC);
 
 CREATE TABLE IF NOT EXISTS model_throughput_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -986,7 +986,7 @@ class HttpIntegrationTests(unittest.TestCase):
             session_ttl_hours=12,
             cookie_secure=False,
             history_points=120,
-            history_retention_hours=24,
+            history_retention_hours=192,
         )
         self.application = SparkGridApp(self.settings)
         self.server = SparkGridServer(("127.0.0.1", 0), self.application)
@@ -1111,7 +1111,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.5.2")
+        self.assertEqual(info["version"], "0.5.3")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)
@@ -1443,12 +1443,25 @@ class HttpIntegrationTests(unittest.TestCase):
 
     def test_runtime_settings_are_typed_configurable_and_safe(self) -> None:
         self.login()
+        self.application.db.update_settings(
+            {
+                "ui_history_ranges": [5, 30, 60, 360, 1440],
+                "history_retention_hours": 24,
+            }
+        )
 
         status, payload = self.request("/api/settings")
         self.assertEqual(status, 200)
         for key in ("settings", "fields", "groups", "process", "ssh_defaults"):
             self.assertIn(key, payload)
         self.assertTrue(payload["ssh_defaults"]["password_supported"])
+        self.assertIn(4320, payload["settings"]["ui_history_ranges"])
+        self.assertIn(10080, payload["settings"]["ui_history_ranges"])
+        self.assertGreaterEqual(payload["settings"]["history_retention_hours"], 168)
+
+        status, long_history = self.request("/api/history/cluster?minutes=10080")
+        self.assertEqual(status, 200)
+        self.assertEqual(long_history["minutes"], 10080)
 
         status, updated = self.request(
             "/api/settings",
@@ -1485,6 +1498,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.assertFalse(updated["settings"]["discovery_auto_enabled"])
         self.assertEqual(updated["settings"]["ssh_timeout"], 6.5)
         self.assertEqual(updated["settings"]["ui_history_ranges"], [5, 15, 30])
+        self.assertGreaterEqual(updated["settings"]["history_retention_hours"], 168)
         self.assertEqual(updated["settings"]["ui_timezone"], "UTC")
         self.assertEqual(updated["settings"]["model_default_port"], 18080)
         self.assertEqual(updated["settings"]["model_scheme"], "https")
