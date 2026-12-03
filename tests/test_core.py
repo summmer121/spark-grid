@@ -986,7 +986,7 @@ class HttpIntegrationTests(unittest.TestCase):
             session_ttl_hours=12,
             cookie_secure=False,
             history_points=120,
-            history_retention_hours=192,
+            history_retention_hours=24,
         )
         self.application = SparkGridApp(self.settings)
         self.server = SparkGridServer(("127.0.0.1", 0), self.application)
@@ -1111,7 +1111,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.5.3")
+        self.assertEqual(info["version"], "0.5.4")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)
@@ -1527,6 +1527,7 @@ class HttpIntegrationTests(unittest.TestCase):
             updated["settings"]["ssh_gpu_metrics_timeout_seconds"],
             2.5,
         )
+
         self.assertEqual(
             updated["settings"]["ssh_cpu_sample_interval_seconds"],
             0.75,
@@ -1581,6 +1582,15 @@ class HttpIntegrationTests(unittest.TestCase):
             audit, ensure_ascii=False
         )
         self.assertNotIn("ssh_password", serialized)
+
+    def test_long_history_ranges_extend_retention(self) -> None:
+        self.login()
+        status, payload = self.request("/api/settings")
+        self.assertEqual(status, 200)
+        self.assertIn(10080, payload["settings"]["ui_history_ranges"])
+        self.assertGreaterEqual(payload["settings"]["history_retention_hours"], 168)
+        stored = self.application.db.get_settings()
+        self.assertGreaterEqual(stored["history_retention_hours"], 168)
 
 
 class ModelAIGCValidationTests(unittest.TestCase):

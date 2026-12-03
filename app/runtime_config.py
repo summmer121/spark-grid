@@ -765,9 +765,11 @@ def _config_fields(settings: Settings) -> tuple[ConfigField, ...]:
         ConfigField(
             "ui_history_ranges", "历史范围选项", "详情抽屉可选的历史分钟数，用逗号分隔。",
             "interface", "list_int",
-            _env_list(
-                "SPARK_UI_HISTORY_RANGES",
-                ",".join(str(value) for value in DEFAULT_UI_HISTORY_RANGES),
+            _list_int_value(
+                _env_list(
+                    "SPARK_UI_HISTORY_RANGES",
+                    ",".join(str(value) for value in DEFAULT_UI_HISTORY_RANGES),
+                )
             ),
             5,
             10080,
@@ -904,6 +906,17 @@ class RuntimeConfig:
                     "ui_history_ranges": result["ui_history_ranges"],
                     "history_retention_hours": result["history_retention_hours"],
                 }
+            )
+        max_range_minutes = max(int(value) for value in result["ui_history_ranges"])
+        max_range_hours = (max_range_minutes + 59) // 60
+        required_retention = max_range_hours + 24 if max_range_hours > 24 else 0
+        if (
+            required_retention
+            and int(result["history_retention_hours"]) < required_retention
+        ):
+            result["history_retention_hours"] = required_retention
+            self.db.update_settings(
+                {"history_retention_hours": required_retention}
             )
         return result
 
