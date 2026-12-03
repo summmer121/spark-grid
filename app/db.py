@@ -110,6 +110,14 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS aigc_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    endpoint TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    api_key_ciphertext TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL
+);
 """
 
 
@@ -790,6 +798,79 @@ class Database:
             }
             for row in rows
         ]
+
+    def get_aigc_config(self) -> dict[str, Any]:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT endpoint, model, api_key_ciphertext, updated_at
+                FROM aigc_config
+                WHERE id = 1
+                """
+            ).fetchone()
+        if not row:
+            return {
+                "endpoint": "",
+                "model": "",
+                "has_api_key": False,
+                "updated_at": 0,
+            }
+        return {
+            "endpoint": str(row["endpoint"] or ""),
+            "model": str(row["model"] or ""),
+            "has_api_key": bool(row["api_key_ciphertext"]),
+            "updated_at": int(row["updated_at"] or 0),
+        }
+
+    def get_aigc_api_key(self) -> str:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT api_key_ciphertext
+                FROM aigc_config
+                WHERE id = 1
+                """
+            ).fetchone()
+        if not row or not row["api_key_ciphertext"]:
+            return ""
+        return self.credential_cipher.decrypt(row["api_key_ciphertext"])
+
+    def save_aigc_config(
+        self,
+        endpoint: str,
+        model: str,
+        api_key: str | None = None,
+        clear_key: bool = False,
+    ) -> dict[str, Any]:
+        with self.connect() as connection:
+            existing = connection.execute(
+                """
+                SELECT endpoint, api_key_ciphertext
+                FROM aigc_config
+                WHERE id = 1
+                """
+            ).fetchone()
+            ciphertext = str(existing["api_key_ciphertext"] or "") if existing else ""
+            if clear_key:
+                ciphertext = ""
+            elif api_key:
+                ciphertext = self.credential_cipher.encrypt(str(api_key).strip())
+            elif existing and str(existing["endpoint"] or "") != endpoint:
+                ciphertext = ""
+            connection.execute(
+                """
+                INSERT INTO aigc_config(
+                    id, endpoint, model, api_key_ciphertext, updated_at
+                ) VALUES (1, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    endpoint = excluded.endpoint,
+                    model = excluded.model,
+                    api_key_ciphertext = excluded.api_key_ciphertext,
+                    updated_at = excluded.updated_at
+                """,
+                (endpoint, model, ciphertext, _now()),
+            )
+        return self.get_aigc_config()
 
     def prune_history(self, retention_hours: int) -> int:
         cutoff = _now() - retention_hours * 3600

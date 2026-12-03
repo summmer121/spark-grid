@@ -34,6 +34,7 @@
     aigc: {
       endpoint: "",
       apiKey: "",
+      keySaved: false,
       connecting: false,
       mode: "generate",
       prompt: "",
@@ -805,7 +806,7 @@
       if (view === "discovery") loadDiscovery();
       if (view === "alerts") loadAlertRules();
       if (view === "chat") loadChatInfo();
-      if (view === "aigc") loadAigcInfo();
+      if (view === "aigc") loadAigcPage();
       if (view === "keymgr") loadKeyInfo();
       if (view === "audit") loadAudit();
       if (view === "model") {
@@ -3543,8 +3544,13 @@
           <details class="aigc-connection" open>
             <summary><span>服务设置</span><small class="${connected ? "connected" : ""}">${connected ? "已连接" : "自定义"}</small></summary>
             <label class="field"><span>API Base URL</span><input class="text-input" id="aigcEndpoint" name="endpoint" value="${escapeHtml(state.aigc.endpoint)}" placeholder="http://192.168.10.11:8000/v1"></label>
-            <label class="field"><span>API Key</span><input class="text-input" id="aigcApiKey" name="api_key" type="password" autocomplete="new-password" spellcheck="false" value="${escapeHtml(state.aigc.apiKey)}" placeholder="可留空"></label>
-            <button class="button secondary compact" type="button" data-action="aigc-connect" ${connecting ? "disabled" : ""}>${icon(connecting ? "loader-circle" : "plug", connecting ? "spin" : "")}<span>${connecting ? "连接中" : "获取模型列表"}</span></button>
+            <label class="field"><span>API Key</span><input class="text-input" id="aigcApiKey" name="api_key" type="password" autocomplete="new-password" spellcheck="false" value="${escapeHtml(state.aigc.apiKey)}" placeholder="${state.aigc.keySaved ? "已加密保存，留空继续使用" : "可留空"}"></label>
+            <div class="aigc-key-state ${state.aigc.keySaved ? "saved" : ""}">${icon(state.aigc.keySaved ? "shield-check" : "key-round")}<span>${state.aigc.keySaved ? "API Key 已加密保存在服务端" : "API Key 尚未保存"}</span></div>
+            <div class="aigc-connection-actions">
+              <button class="button secondary compact" type="button" data-action="aigc-connect" ${connecting ? "disabled" : ""}>${icon(connecting ? "loader-circle" : "plug", connecting ? "spin" : "")}<span>${connecting ? "连接中" : "获取模型列表"}</span></button>
+              <button class="button ghost compact" type="button" data-action="aigc-save-config">${icon("save")}<span>保存配置</span></button>
+              ${state.aigc.keySaved ? `<button class="button ghost compact danger" type="button" data-action="aigc-clear-key">${icon("trash-2")}<span>清除 Key</span></button>` : ""}
+            </div>
           </details>
         </aside>
         <section class="aigc-workarea">
@@ -3633,6 +3639,57 @@
     }
   }
 
+  async function loadAigcConfig(render = true) {
+    try {
+      const config = await api("/api/model/aigc/config");
+      if (config.endpoint) state.aigc.endpoint = String(config.endpoint);
+      if (config.model) state.aigc.model = String(config.model);
+      state.aigc.keySaved = Boolean(config.has_api_key);
+    } catch (error) {
+      if (error.status !== 401) showToast(error.message, "error");
+    }
+    if (render && state.view === "aigc") renderAigc();
+  }
+
+  async function saveAigcConfig(silent = false) {
+    readAigcConnectionFromForm();
+    const modelValue = String(
+      $('input[name="model"]')?.value ?? state.aigc.model,
+    ).trim();
+    state.aigc.model = modelValue;
+    if (!state.aigc.endpoint) {
+      if (!silent) showToast("请填写 API Base URL", "error");
+      return false;
+    }
+    try {
+      const saved = await api("/api/model/aigc/config", {
+        method: "POST",
+        body: {
+          endpoint: state.aigc.endpoint,
+          model: modelValue,
+          api_key: state.aigc.apiKey || undefined,
+        },
+      });
+      state.aigc.endpoint = saved.endpoint || state.aigc.endpoint;
+      state.aigc.model = saved.model || modelValue;
+      state.aigc.keySaved = Boolean(saved.has_api_key);
+      if (state.aigc.apiKey) state.aigc.apiKey = "";
+      saveAigcPreferences();
+      if (!silent) showToast("AIGC 服务配置已加密保存", "success");
+      if (state.view === "aigc") renderAigc();
+      return true;
+    } catch (error) {
+      if (!silent) showToast(error.message, "error");
+      return false;
+    }
+  }
+
+  async function loadAigcPage() {
+    await loadAigcConfig(false);
+    if (state.aigc.endpoint) await loadAigcInfo();
+    else if (state.view === "aigc") renderAigc();
+  }
+
   async function loadAigcInfo() {
     readAigcConnectionFromForm();
     if (!state.aigc.endpoint) {
@@ -3656,6 +3713,7 @@
       if (!state.aigc.model && state.aigcInfo.models?.length) {
         state.aigc.model = state.aigcInfo.models[0];
       }
+      await saveAigcConfig(true);
       showToast("图片服务连接成功", "success");
     } catch (error) {
       state.aigcInfo = { available: false, error: error.message, models: [], endpoint: state.aigc.endpoint };
@@ -3664,6 +3722,25 @@
     } finally {
       state.aigc.connecting = false;
       if (state.view === "aigc") renderAigc();
+    }
+  }
+
+  async function clearAigcSavedKey() {
+    if (!state.aigc.endpoint) return;
+    try {
+      const saved = await api("/api/model/aigc/config", {
+        method: "POST",
+        body: {
+          endpoint: state.aigc.endpoint,
+          model: state.aigc.model,
+          clear_api_key: true,
+        },
+      });
+      state.aigc.keySaved = Boolean(saved.has_api_key);
+      renderAigc();
+      showToast("已清除保存的 API Key", "success");
+    } catch (error) {
+      showToast(error.message, "error");
     }
   }
 
@@ -3707,6 +3784,10 @@
     state.aigc.guidance = state.aigc.styleLevel;
     state.aigc.seed = String(data.get("seed") || "").trim();
     saveAigcPreferences();
+    if (!(await saveAigcConfig(true))) {
+      showToast("AIGC 服务配置保存失败", "error");
+      return;
+    }
     state.aigc.busy = true;
     state.aigc.lastError = "";
     state.aigc.images = [];
@@ -5398,6 +5479,10 @@
           await sendChat();
         } else if (action === "aigc-connect") {
           await loadAigcInfo();
+        } else if (action === "aigc-save-config") {
+          await saveAigcConfig();
+        } else if (action === "aigc-clear-key") {
+          await clearAigcSavedKey();
         } else if (action === "aigc-mode") {
           state.aigc.mode = actionElement.dataset.mode === "edit" ? "edit" : "generate";
           saveAigcPreferences();

@@ -87,6 +87,26 @@ class UpdateTests(unittest.TestCase):
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_aigc_config_encrypts_api_key(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(Path(directory) / "test.db")
+            config = db.save_aigc_config(
+                "http://192.0.2.60:9000/v1",
+                "Qwen-Image-2.1",
+                api_key="saved-aigc-secret",
+            )
+            self.assertTrue(config["has_api_key"])
+            self.assertEqual(db.get_aigc_api_key(), "saved-aigc-secret")
+            self.assertNotIn(
+                b"saved-aigc-secret",
+                db.path.read_bytes(),
+            )
+            cleared = db.save_aigc_config(
+                "http://192.0.2.61:9000/v1",
+                "Qwen-Image-2.1",
+            )
+            self.assertFalse(cleared["has_api_key"])
+
     def test_cluster_network_history_uses_bucket_maximum(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             db = Database(Path(directory) / "test.db")
@@ -99,16 +119,17 @@ class DatabaseTests(unittest.TestCase):
                 (first["id"], now - 200, 2_000_000_000, 2_000_000_000),
                 (second["id"], now - 200, 1_500_000_000, 1_500_000_000),
             ]
-            with db.connect() as connection:
-                connection.executemany(
-                    """
-                    INSERT INTO metrics_history(
-                        node_id, ts, cpu, memory, gpu, temperature, rx_rate, tx_rate
-                    ) VALUES (?, ?, 0, 0, 0, 0, ?, ?)
-                    """,
-                    rows,
-                )
-            history = db.load_cluster_network_history(30, max_points=1)
+            with patch("app.db._now", return_value=now):
+                with db.connect() as connection:
+                    connection.executemany(
+                        """
+                        INSERT INTO metrics_history(
+                            node_id, ts, cpu, memory, gpu, temperature, rx_rate, tx_rate
+                        ) VALUES (?, ?, 0, 0, 0, 0, ?, ?)
+                        """,
+                        rows,
+                    )
+                history = db.load_cluster_network_history(30, max_points=1)
             self.assertEqual(len(history), 1)
             self.assertEqual(history[0]["sample_ts"], now - 200)
             self.assertEqual(history[0]["total"], 7_000_000_000)
@@ -1082,7 +1103,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.4.1")
+        self.assertEqual(info["version"], "0.4.2")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)
@@ -1290,6 +1311,52 @@ class HttpIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload["mode"], "edit")
         self.assertEqual(edit.call_args.args[0]["prompt"], "Convert to watercolor")
+
+    def test_aigc_saved_config_reuses_encrypted_key(self) -> None:
+        self.login()
+        endpoint = "http://192.0.2.60:9000/v1"
+        saved_key = "persisted-aigc-key"
+        status, saved = self.request(
+            "/api/model/aigc/config",
+            "POST",
+            {
+                "endpoint": endpoint,
+                "model": "Qwen-Image-2.1",
+                "api_key": saved_key,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(saved["has_api_key"])
+        self.assertNotIn(saved_key, json.dumps(saved))
+
+        status, loaded = self.request("/api/model/aigc/config")
+        self.assertEqual(status, 200)
+        self.assertTrue(loaded["has_api_key"])
+        self.assertNotIn("api_key", loaded)
+
+        with patch.object(
+            self.application.model_aigc,
+            "generate",
+            return_value={
+                "ok": True,
+                "endpoint": endpoint,
+                "model": "Qwen-Image-2.1",
+                "images": [{"b64_json": "iVBORw0KGgo="}],
+                "metrics": {"count": 1, "size": "1024x1024", "total_ms": 1000},
+            },
+        ) as generate:
+            status, _ = self.request(
+                "/api/model/aigc",
+                "POST",
+                {
+                    "endpoint": endpoint,
+                    "prompt": "a saved-key image",
+                    "size": "1024x1024",
+                    "n": 1,
+                },
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(generate.call_args.kwargs["api_key"], saved_key)
 
     def test_password_auth_for_scan_bulk_add_and_edit(self) -> None:
         self.login()

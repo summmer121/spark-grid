@@ -583,6 +583,8 @@ class SparkGridHandler(BaseHTTPRequestHandler):
                     self._json(self.app.model_chat.info(api_key=api_key or None))
                 elif parsed.path == "/api/model/key":
                     self._json(self.app.model_chat.key_info())
+                elif parsed.path == "/api/model/aigc/config":
+                    self._json(self.app.db.get_aigc_config())
                 elif parsed.path == "/api/model/logs":
                     config = self.app.config.current()
                     query = urllib.parse.parse_qs(parsed.query)
@@ -752,6 +754,9 @@ class SparkGridHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/model/aigc/info":
                 self._model_aigc_info(user)
+                return
+            if path == "/api/model/aigc/config":
+                self._model_aigc_config(user)
                 return
             if path == "/api/nodes/bulk":
                 self._bulk_add_nodes(user)
@@ -1161,6 +1166,8 @@ class SparkGridHandler(BaseHTTPRequestHandler):
     def _model_aigc(self, user: dict[str, Any]) -> None:
         payload = self._read_json(max_bytes=40_000_000)
         api_key = str(payload.pop("api_key", "") or "").strip() or None
+        if not api_key:
+            api_key = self._saved_aigc_api_key(payload.get("endpoint")) or None
         try:
             if str(payload.get("mode") or "generate") == "edit":
                 result = self.app.model_aigc.generate_edit(
@@ -1185,6 +1192,8 @@ class SparkGridHandler(BaseHTTPRequestHandler):
     def _model_aigc_info(self, user: dict[str, Any]) -> None:
         payload = self._read_json(max_bytes=64_000)
         api_key = str(payload.pop("api_key", "") or "").strip() or None
+        if not api_key:
+            api_key = self._saved_aigc_api_key(payload.get("endpoint")) or None
         try:
             result = self.app.model_aigc.info(
                 payload.get("endpoint"),
@@ -1201,6 +1210,43 @@ class SparkGridHandler(BaseHTTPRequestHandler):
             self.client_address[0],
         )
         self._json(result)
+
+    def _saved_aigc_api_key(self, endpoint: Any) -> str:
+        saved = self.app.db.get_aigc_config()
+        if not saved["has_api_key"] or not saved["endpoint"]:
+            return ""
+        try:
+            requested = self.app.model_aigc.normalize_endpoint(endpoint)
+            stored = self.app.model_aigc.normalize_endpoint(saved["endpoint"])
+        except AigcError:
+            return ""
+        return self.app.db.get_aigc_api_key() if requested == stored else ""
+
+    def _model_aigc_config(self, user: dict[str, Any]) -> None:
+        payload = self._read_json(max_bytes=64_000)
+        api_key = str(payload.get("api_key") or "").strip() or None
+        clear_key = bool(payload.get("clear_api_key"))
+        destination = str(payload.get("endpoint") or "").strip()
+        model = str(payload.get("model") or "").strip()[:300]
+        try:
+            endpoint = self.app.model_aigc.normalize_endpoint(destination)
+        except AigcError as exc:
+            self._error(400, str(exc))
+            return
+        saved = self.app.db.save_aigc_config(
+            endpoint,
+            model,
+            api_key=api_key,
+            clear_key=clear_key,
+        )
+        self.app.db.add_audit(
+            user,
+            "model.aigc.config",
+            endpoint,
+            f"model={model}; key_saved={saved['has_api_key']}",
+            self.client_address[0],
+        )
+        self._json(saved)
 
     def _model_service_action(self, user: dict[str, Any] | None) -> None:
         payload = self._read_json()

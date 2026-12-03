@@ -3628,6 +3628,35 @@ svg {
   margin: 0 10px 9px;
 }
 
+.aigc-key-state {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 10px 9px;
+  color: #7b877f;
+  font-size: 8px;
+}
+
+.aigc-key-state.saved {
+  color: #8ddca7;
+}
+
+.aigc-key-state svg {
+  width: 12px;
+  height: 12px;
+}
+
+.aigc-connection-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 0 10px 9px;
+}
+
+.aigc-connection-actions .button {
+  margin: 0;
+}
+
 .aigc-workarea {
   min-width: 0;
   padding: 16px;
@@ -3911,7 +3940,8 @@ svg {
 
 .aigc-task-list {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(260px, 300px));
+  justify-content: start;
   gap: 8px;
 }
 
@@ -3932,7 +3962,7 @@ svg {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px;
+  padding: 6px 7px;
   border-bottom: 1px solid var(--line-soft);
   color: var(--muted);
   font: 8px/1 Consolas, monospace;
@@ -3963,15 +3993,15 @@ svg {
 
 .aigc-task-body {
   display: grid;
-  grid-template-columns: 52px minmax(0, 1fr);
+  grid-template-columns: 44px minmax(0, 1fr);
   align-items: center;
-  gap: 8px;
-  padding: 8px;
+  gap: 7px;
+  padding: 7px;
 }
 
 .aigc-task-body img {
-  width: 52px;
-  height: 52px;
+  width: 44px;
+  height: 44px;
   object-fit: cover;
   border-radius: 4px;
   background: #0b0f10;
@@ -3998,12 +4028,12 @@ svg {
 .aigc-task-actions {
   display: flex;
   gap: 3px;
-  padding: 0 8px 8px;
+  padding: 0 7px 7px;
 }
 
 .aigc-task-actions .button {
-  min-height: 28px;
-  padding: 0 7px;
+  min-height: 25px;
+  padding: 0 6px;
   font-size: 8px;
   text-decoration: none;
 }
@@ -4043,7 +4073,7 @@ svg {
   }
 
   .aigc-task-list {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(260px, 300px));
   }
 
   .chat-key-recovery-head,
