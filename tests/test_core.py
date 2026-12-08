@@ -1111,7 +1111,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.5.4")
+        self.assertEqual(info["version"], "0.5.5")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)
@@ -1962,6 +1962,26 @@ class ModelControlParsingTests(unittest.TestCase):
         )
         self.assertEqual(out["phase"], "ready")
         self.assertEqual(out["healthy_port"], 8888)
+
+    def test_classify_activating_with_health_is_ready(self):
+        out = self._classify(
+            ActiveState="activating",
+            SubState="start",
+            __containers__=["spark-ds41f|running"],
+            __health__={8888: 200},
+        )
+        self.assertEqual(out["phase"], "ready")
+        self.assertEqual(out["healthy_port"], 8888)
+
+    def test_classify_activating_with_container_is_warming(self):
+        out = self._classify(
+            ActiveState="activating",
+            SubState="start",
+            __containers__=["spark-ds41f|running"],
+            __health__={8888: 503},
+        )
+        self.assertEqual(out["phase"], "warming")
+        self.assertIn("\u7b49\u5f85 /health", out["phase_detail"])
 
     def test_classify_warming_when_container_up_without_health(self):
         out = self._classify(

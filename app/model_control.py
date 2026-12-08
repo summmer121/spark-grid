@@ -335,7 +335,13 @@ class ModelControl:
         error_hint = ""
         progress: float | None = None
 
-        if active_state == "activating":
+        if healthy_port:
+            phase = "ready"
+            detail = f"{healthy_port} /health \u6b63\u5e38"
+        elif active_state == "activating" and containers:
+            phase = "warming"
+            detail = f"{len(containers)} \u4e2a\u5bb9\u5668\u8fd0\u884c\u4e2d\uff0c\u7b49\u5f85 /health"
+        elif active_state == "activating":
             phase = "starting"
             if elapsed is not None:
                 detail = f"脚本运行 {_human_seconds(elapsed)}"
