@@ -307,6 +307,45 @@ except Exception as exc:
     write_state("failed", error=str(exc)[:500])
 """
 
+REMOTE_STATE_SCRIPT = r"""
+import json
+import os
+import sys
+
+path = sys.argv[1]
+try:
+    stat = os.stat(path)
+except OSError:
+    print(json.dumps({"_state_missing": True}))
+    raise SystemExit(0)
+try:
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+except (OSError, ValueError):
+    print(json.dumps({"_state_missing": True, "_state_invalid": True}))
+    raise SystemExit(0)
+if not isinstance(data, dict):
+    print(json.dumps({"_state_missing": True, "_state_invalid": True}))
+    raise SystemExit(0)
+data["_state_mtime"] = int(stat.st_mtime)
+try:
+    pid = int(data.get("pid") or 0)
+except (TypeError, ValueError):
+    pid = 0
+if pid > 0:
+    try:
+        os.kill(pid, 0)
+        data["_pid_alive"] = True
+    except OSError:
+        data["_pid_alive"] = False
+else:
+    data["_pid_alive"] = False
+print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+"""
+
+DOWNLOAD_STATE_MISSING_LIMIT = 10
+DOWNLOAD_STATE_STALE_SECONDS = 15
+
 
 def _source_key(value: str) -> str:
     normalized = str(value or "").strip().lower()
@@ -823,10 +862,16 @@ rm -f {shlex.quote(remote_bundle)}
         return result
 
     def _read_state(self, node: dict[str, Any], state_path: str) -> dict[str, Any] | None:
+        script = base64.b64encode(REMOTE_STATE_SCRIPT.encode()).decode()
+        python = shlex.split(str(self.config.current().ssh_remote_python or "python3"))
+        command = (
+            f"echo {shlex.quote(script)} | base64 -d | "
+            f"{shlex.join(python)} - {shlex.quote(state_path)}"
+        )
         try:
             output = self._run(
                 node,
-                ["bash", "-lc", f"cat {shlex.quote(state_path)} 2>/dev/null || true"],
+                ["bash", "-lc", command],
                 timeout=10,
             )
         except RepositoryError:
@@ -838,34 +883,66 @@ rm -f {shlex.quote(remote_bundle)}
 
     def _monitor(self, task_id: str, node: dict[str, Any], state_path: str) -> None:
         final_status = ""
+        missing_reads = 0
         while True:
-            current = self.db.get_model_download_task(task_id)
-            current_status = str((current or {}).get("status") or "")
-            if current_status == "cancelled":
-                break
-            state = self._read_state(node, state_path)
-            if state:
-                status = str(state.get("status") or "running")
-                if current_status == "paused" and status == "running":
-                    status = "paused"
-                self.db.update_model_download_task(
-                    task_id,
-                    {
-                        "status": status,
-                        "downloaded_bytes": int(state.get("downloaded_bytes") or 0),
-                        "total_bytes": int(state.get("total_bytes") or 0),
-                        "speed_bps": float(state.get("speed_bps") or 0),
-                        "eta_seconds": state.get("eta_seconds"),
-                        "files_done": int(state.get("files_done") or 0),
-                        "files_total": int(state.get("files_total") or 0),
-                        "remote_pid": int(state.get("pid") or 0),
-                        "error": str(state.get("error") or ""),
-                        "finished_at": int(time.time()) if status in {"completed", "failed", "cancelled"} else None,
-                    },
-                )
-                if status in {"completed", "failed", "cancelled"}:
-                    final_status = status
+            try:
+                current = self.db.get_model_download_task(task_id)
+                if not current:
                     break
+                current_status = str(current.get("status") or "")
+                if current_status == "cancelled":
+                    break
+                state = self._read_state(node, state_path)
+                if state and state.get("_state_missing"):
+                    missing_reads += 1
+                    if missing_reads >= DOWNLOAD_STATE_MISSING_LIMIT:
+                        self.db.update_model_download_task(
+                            task_id,
+                            {
+                                "status": "failed",
+                                "speed_bps": 0,
+                                "eta_seconds": None,
+                                "error": "远端下载状态文件不存在，无法确认下载进程",
+                                "finished_at": int(time.time()),
+                            },
+                        )
+                        final_status = "failed"
+                        break
+                elif state:
+                    missing_reads = 0
+                    status = str(state.get("status") or "running")
+                    error = str(state.get("error") or "")
+                    if current_status == "paused" and status == "running":
+                        status = "paused"
+                    state_age = time.time() - float(state.get("_state_mtime") or 0)
+                    if (
+                        status == "running"
+                        and state.get("_pid_alive") is False
+                        and state_age >= DOWNLOAD_STATE_STALE_SECONDS
+                    ):
+                        status = "failed"
+                        error = error or "远端下载进程已退出，未写入最终状态"
+                    self.db.update_model_download_task(
+                        task_id,
+                        {
+                            "status": status,
+                            "downloaded_bytes": int(state.get("downloaded_bytes") or 0),
+                            "total_bytes": int(state.get("total_bytes") or 0),
+                            "speed_bps": float(state.get("speed_bps") or 0),
+                            "eta_seconds": state.get("eta_seconds"),
+                            "files_done": int(state.get("files_done") or 0),
+                            "files_total": int(state.get("files_total") or 0),
+                            "remote_pid": int(state.get("pid") or 0),
+                            "error": error,
+                            "finished_at": int(time.time()) if status in {"completed", "failed", "cancelled"} else None,
+                        },
+                    )
+                    if status in {"completed", "failed", "cancelled"}:
+                        final_status = status
+                        break
+            except Exception:
+                # A single malformed state or transient database error must not end monitoring.
+                pass
             time.sleep(1.5)
         if final_status == "completed":
             task = self.db.get_model_download_task(task_id) or {}

@@ -37,6 +37,8 @@ from app.model_monitor import (
     _sum_metric,
 )
 from app.model_repository import (
+    REMOTE_DOWNLOAD_SCRIPT,
+    REMOTE_STATE_SCRIPT,
     ModelRepository,
     RepositoryError,
     parse_reference,
@@ -118,7 +120,7 @@ class DatabaseTests(unittest.TestCase):
             db = Database(Path(directory) / "test.db")
             first = db.add_node(host="192.0.2.11", name="spark1")
             second = db.add_node(host="192.0.2.12", name="spark2")
-            now = int(time.time())
+            now = 1_800_000_500
             rows = [
                 (first["id"], now - 300, 1_000_000_000, 1_000_000_000),
                 (second["id"], now - 300, 500_000_000, 500_000_000),
@@ -860,6 +862,8 @@ class RemoteScriptTests(unittest.TestCase):
     def test_remote_scripts_compile(self) -> None:
         compile(REMOTE_INFO_SCRIPT, "<remote-info>", "exec")
         compile(REMOTE_METRICS_SCRIPT, "<remote-metrics>", "exec")
+        compile(REMOTE_DOWNLOAD_SCRIPT, "<remote-download>", "exec")
+        compile(REMOTE_STATE_SCRIPT, "<remote-state>", "exec")
         self.assertIn('"metrics_schema": 5', REMOTE_METRICS_SCRIPT)
         self.assertIn("power estimate", REMOTE_METRICS_SCRIPT)
         self.assertNotIn("200000", REMOTE_METRICS_SCRIPT)
@@ -1230,7 +1234,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.6.8")
+        self.assertEqual(info["version"], "0.6.9")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)
