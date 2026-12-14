@@ -90,6 +90,7 @@
       filterQuery: "",
       visibility: "all",
       hideDownloading: false,
+      noteTarget: null,
       scanHost: "",
       scanPort: 22,
       scanUser: "",
@@ -5200,6 +5201,7 @@
       repo_id: model.path || model.repo_id || model.name,
       source: "local",
       source_label: "本地扫描",
+      host: model.host || repo.scanHost || repo.settings?.default_host || "",
       local: true,
     }));
     const seen = new Set();
@@ -5239,8 +5241,32 @@
         ? "本地模型"
         : "可下载";
     const action = model.local
-      ? `<button class="button secondary compact" data-action="repository-copy-path" data-path="${escapeHtml(model.path || "")}">${icon("copy")}<span>复制路径</span></button>`
+      ? `
+        <button class="button ghost compact" data-action="repository-local-detail" data-path="${escapeHtml(model.path || "")}" data-host="${escapeHtml(model.host || "")}" title="查看权重路径">${icon("folder-search")}</button>
+        <button class="button ghost compact" data-action="repository-local-note" data-path="${escapeHtml(model.path || "")}" data-host="${escapeHtml(model.host || "")}" data-note="${escapeHtml(model.note || "")}" title="编辑备注">${icon("notebook-pen")}</button>
+        <button class="button ghost compact" data-action="repository-copy-path" data-path="${escapeHtml(model.path || "")}" title="复制路径">${icon("copy")}</button>
+        <button class="button ghost compact danger" data-action="repository-local-delete" data-path="${escapeHtml(model.path || "")}" data-host="${escapeHtml(model.host || "")}" title="删除模型">${icon("trash-2")}</button>
+      `
       : `<button class="button primary-button compact" data-action="repository-download" data-repo="${escapeHtml(model.repo_id || "")}">${icon("download")}<span>下载</span></button>`;
+    const totalBytes = Number(activeTask?.total_bytes || model.size || 0);
+    const downloadedBytes = Number(activeTask?.downloaded_bytes || 0);
+    const percent =
+      totalBytes > 0 ? Math.min(100, (downloadedBytes / totalBytes) * 100) : 0;
+    const progressHtml = activeTask
+      ? `
+        <div class="repository-card-progress">
+          <div class="repository-card-progress-head">
+            <span>${escapeHtml(statusLabel)}</span>
+            <strong>${formatBytes(Number(activeTask.speed_bps || 0))}/s</strong>
+          </div>
+          <div class="repository-card-progress-bar"><i style="width:${Math.max(percent, activeTask.status === "running" ? 2 : 0)}%"></i></div>
+          <div class="repository-card-progress-meta">
+            <span>${formatBytes(downloadedBytes)}${totalBytes ? ` / ${formatBytes(totalBytes)}` : ""}</span>
+            <span>${percent ? `${percent.toFixed(1)}%` : "计算中"} · ETA ${activeTask.eta_seconds == null ? "—" : formatDuration(activeTask.eta_seconds)}</span>
+          </div>
+        </div>
+      `
+      : "";
     return `
       <article class="repository-card ${activeRepos.has(model.repo_id) ? "is-downloading" : ""}">
         <span class="repository-card-badge">${model.local ? "本地" : "公有"}</span>
@@ -5265,8 +5291,10 @@
         </div>
         <div class="repository-card-foot">
           <div><span>${escapeHtml(model.author || model.source_label || "")}</span><small>${escapeHtml(model.source_label || "")}</small></div>
-          <div class="repository-card-actions">${action}</div>
+          <div class="repository-card-actions">${activeTask ? "" : action}</div>
         </div>
+        ${progressHtml}
+        ${model.note ? `<div class="repository-card-note">${escapeHtml(model.note)}</div>` : ""}
       </article>
     `;
   }
@@ -5368,6 +5396,9 @@
             <label class="field"><span>ModelScope 地址</span><input class="text-input" id="repositoryMsEndpoint" value="${escapeHtml(settings.modelscope_endpoint || "")}"></label>
             <label class="field"><span>HF CLI</span><input class="text-input" id="repositoryHfCli" value="${escapeHtml(settings.hf_cli || "")}"></label>
             <label class="field"><span>ModelScope CLI</span><input class="text-input" id="repositoryMsCli" value="${escapeHtml(settings.modelscope_cli || "")}"></label>
+            <label class="field"><span>默认节点 IP</span><input class="text-input" id="repositoryDefaultHost" value="${escapeHtml(settings.default_host || "")}" placeholder="留空使用 HEAD"></label>
+            <label class="field"><span>默认 SSH 端口</span><input class="text-input" id="repositoryDefaultPort" type="number" value="${escapeHtml(settings.default_port || 22)}"></label>
+            <label class="field"><span>默认 SSH 用户</span><input class="text-input" id="repositoryDefaultUser" value="${escapeHtml(settings.default_user || "")}" placeholder="留空使用平台默认"></label>
             <label class="field full"><span>默认保存路径</span><input class="text-input" id="repositoryDefaultPath" value="${escapeHtml(settings.default_path || "/models")}"></label>
             <label class="field full"><span>允许的模型根目录（每行一个）</span><textarea class="textarea repository-roots" id="repositoryAllowedRoots">${escapeHtml((settings.allowed_roots || []).join("\n"))}</textarea></label>
             <label class="field full"><span>扫描根目录（每行一个）</span><textarea class="textarea repository-roots" id="repositoryScanRoots">${escapeHtml((settings.scan_roots || []).join("\n"))}</textarea></label>
@@ -5385,9 +5416,9 @@
         <div class="modal-head"><h3>扫描现有模型</h3><button class="icon-button subtle" data-action="close-modal">${icon("x")}</button></div>
         <div class="modal-body">
           <div class="form-grid">
-            <label class="field"><span>节点 IP / 主机名</span><input class="text-input" id="repositoryScanHost" value="${escapeHtml(repo.scanHost || "")}" placeholder="留空使用 HEAD"></label>
-            <label class="field"><span>SSH 端口</span><input class="text-input" id="repositoryScanPort" type="number" value="${escapeHtml(repo.scanPort || 22)}"></label>
-            <label class="field full"><span>SSH 用户</span><input class="text-input" id="repositoryScanUser" value="${escapeHtml(repo.scanUser || "")}" placeholder="留空使用平台默认"></label>
+            <label class="field"><span>节点 IP / 主机名</span><input class="text-input" id="repositoryScanHost" value="${escapeHtml(repo.scanHost || repo.settings?.default_host || "")}" placeholder="留空使用 HEAD"></label>
+            <label class="field"><span>SSH 端口</span><input class="text-input" id="repositoryScanPort" type="number" value="${escapeHtml(repo.scanPort || repo.settings?.default_port || 22)}"></label>
+            <label class="field full"><span>SSH 用户</span><input class="text-input" id="repositoryScanUser" value="${escapeHtml(repo.scanUser || repo.settings?.default_user || "")}" placeholder="留空使用平台默认"></label>
           </div>
           <div class="repository-hint">扫描使用“源与目录”中的扫描根目录。</div>
         </div>
@@ -5404,6 +5435,9 @@
         api("/api/model/repository/tasks?limit=50"),
       ]);
       repo.settings = settings.settings || {};
+      if (!repo.scanHost) repo.scanHost = repo.settings.default_host || "";
+      if (!repo.scanUser) repo.scanUser = repo.settings.default_user || "";
+      repo.scanPort = Number(repo.settings.default_port || repo.scanPort || 22);
       repo.tasks = tasks.tasks || [];
     } catch (error) {
       showToast(error.message, "error");
@@ -5469,6 +5503,24 @@
     );
   }
 
+  async function persistRepositoryDefaults(values) {
+    try {
+      const result = await api("/api/model/repository/settings", {
+        method: "PATCH",
+        body: values,
+      });
+      state.repository.settings = result.settings || state.repository.settings;
+    } catch (error) {
+      showToast(`默认设置保存失败：${error.message}`, "error");
+    }
+  }
+
+  function repositoryParentPath(path) {
+    const parts = String(path || "").split("/").filter(Boolean);
+    parts.pop();
+    return parts.length ? `/${parts.join("/")}` : "/models";
+  }
+
   async function saveRepositorySettings() {
     const roots = String($("#repositoryAllowedRoots")?.value || "")
       .split(/\s+/)
@@ -5486,6 +5538,9 @@
           modelscope_endpoint: $("#repositoryMsEndpoint")?.value || "",
           hf_cli: $("#repositoryHfCli")?.value || "",
           modelscope_cli: $("#repositoryMsCli")?.value || "",
+          default_host: $("#repositoryDefaultHost")?.value || "",
+          default_port: Number($("#repositoryDefaultPort")?.value || 22),
+          default_user: $("#repositoryDefaultUser")?.value || "",
           default_path: $("#repositoryDefaultPath")?.value || "",
           allowed_roots: roots,
           scan_roots: scanRoots,
@@ -5515,6 +5570,11 @@
       });
       state.repository.localModels = result.models || [];
       state.repository.storage = result.storage || [];
+      await persistRepositoryDefaults({
+        default_host: state.repository.scanHost,
+        default_port: state.repository.scanPort,
+        default_user: state.repository.scanUser,
+      });
       if ($(".modal")) closeModal();
       renderRepository();
     } catch (error) {
@@ -5539,8 +5599,8 @@
             <div class="repository-tags">${(model.tags || []).slice(0, 12).map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}</div>
           </div>
           <div class="form-grid">
-            <label class="field"><span>目标节点 IP</span><input class="text-input" id="repositoryDownloadHost" value="${escapeHtml(nodes[0]?.host || "")}" placeholder="留空使用 HEAD"></label>
-            <label class="field"><span>SSH 端口</span><input class="text-input" id="repositoryDownloadPort" type="number" value="22"></label>
+            <label class="field"><span>目标节点 IP</span><input class="text-input" id="repositoryDownloadHost" value="${escapeHtml(settings.default_host || nodes[0]?.host || "")}" placeholder="留空使用 HEAD"></label>
+            <label class="field"><span>SSH 端口</span><input class="text-input" id="repositoryDownloadPort" type="number" value="${escapeHtml(settings.default_port || 22)}"></label>
             <label class="field"><span>SSH 用户</span><input class="text-input" id="repositoryDownloadUser" value="${escapeHtml(settings.default_user || "")}" placeholder="留空使用平台默认"></label>
             <label class="field"><span>保存路径</span><input class="text-input" id="repositoryDownloadPath" value="${escapeHtml(settings.default_path || "/models")}/${escapeHtml((model.name || "model").replace(/[^A-Za-z0-9_.-]/g, "-"))}"></label>
             <label class="field"><span>Revision</span><input class="text-input" id="repositoryDownloadRevision" value=""></label>
@@ -5556,20 +5616,30 @@
   }
 
   async function startRepositoryDownload() {
+    const targetHost = $("#repositoryDownloadHost")?.value || "";
+    const targetPort = Number($("#repositoryDownloadPort")?.value || 22);
+    const targetUser = $("#repositoryDownloadUser")?.value || "";
+    const targetPath = $("#repositoryDownloadPath")?.value || "";
     try {
       const result = await api("/api/model/repository/tasks", {
         method: "POST",
         body: {
           source: $("#repositoryDownloadSource")?.value || "",
           repo_id: $("#repositoryDownloadRepo")?.value || "",
-          target_host: $("#repositoryDownloadHost")?.value || "",
-          target_port: Number($("#repositoryDownloadPort")?.value || 22),
-          target_user: $("#repositoryDownloadUser")?.value || "",
-          target_path: $("#repositoryDownloadPath")?.value || "",
+          target_host: targetHost,
+          target_port: targetPort,
+          target_user: targetUser,
+          target_path: targetPath,
           revision: $("#repositoryDownloadRevision")?.value || "",
           endpoint: $("#repositoryDownloadEndpoint")?.value || "",
           total_bytes: Number($("#repositoryDownloadTotal")?.value || 0),
         },
+      });
+      await persistRepositoryDefaults({
+        default_host: targetHost,
+        default_port: targetPort,
+        default_user: targetUser,
+        default_path: repositoryParentPath(targetPath),
       });
       closeModal();
       showToast("下载任务已提交");
@@ -5578,6 +5648,109 @@
     } catch (error) {
       showToast(error.message, "error");
     }
+  }
+
+  async function showRepositoryLocalDetail(host, path, note = "") {
+    try {
+      const detail = await api("/api/model/repository/local/detail", {
+        method: "POST",
+        body: {
+          target_host: host,
+          target_port: state.repository.settings?.default_port || 22,
+          target_user: state.repository.settings?.default_user || "",
+          path,
+        },
+      });
+      const files = (detail.files || []).slice(0, 120);
+      openModal(`
+        <div class="modal wide">
+          <div class="modal-head"><h3>模型权重路径</h3><button class="icon-button subtle" data-action="close-modal">${icon("x")}</button></div>
+          <div class="modal-body repository-detail-body">
+            <div class="repository-detail-path">${escapeHtml(detail.path || path)}</div>
+            <div class="network-history-stats">
+              <div><span>总大小</span><strong>${formatBytes(detail.size || 0)}</strong></div>
+              <div><span>文件数</span><strong>${formatNumber(detail.files?.length || 0, 0)}</strong></div>
+              <div><span>备注</span><strong>${escapeHtml(detail.note || note || "—")}</strong></div>
+              <div><span>架构</span><strong>${escapeHtml(detail.config?.architectures?.join(", ") || detail.config?.model_type || "—")}</strong></div>
+            </div>
+            <div class="repository-file-list">
+              ${files.length ? files.map((file) => `<div><span>${escapeHtml(file.name)}</span><strong>${formatBytes(file.size || 0)}</strong></div>`).join("") : '<div class="repository-empty">没有可读取的文件</div>'}
+            </div>
+          </div>
+        </div>
+      `);
+    } catch (error) {
+      showToast(error.message, "error");
+    }
+  }
+
+  function openRepositoryNote(host, path, note = "") {
+    state.repository.noteTarget = { host, path };
+    openModal(`
+      <div class="modal">
+        <div class="modal-head"><h3>模型备注</h3><button class="icon-button subtle" data-action="close-modal">${icon("x")}</button></div>
+        <div class="modal-body">
+          <div class="repository-detail-path">${escapeHtml(path)}</div>
+          <label class="field"><span>备注内容</span><textarea class="textarea" id="repositoryNoteText" placeholder="例如：生产主模型、等待替换、仅用于测试">${escapeHtml(note || "")}</textarea></label>
+        </div>
+        <div class="modal-foot"><button class="button secondary" data-action="close-modal">取消</button><button class="button primary-button" data-action="repository-note-save">${icon("save")}<span>保存备注</span></button></div>
+      </div>
+    `);
+  }
+
+  async function saveRepositoryNote() {
+    const target = state.repository.noteTarget;
+    if (!target) return;
+    try {
+      const result = await api("/api/model/repository/notes", {
+        method: "PATCH",
+        body: {
+          target_host: target.host,
+          path: target.path,
+          note: $("#repositoryNoteText")?.value || "",
+        },
+      });
+      for (const model of state.repository.localModels || []) {
+        if (model.path === target.path && (model.host || "") === target.host) {
+          model.note = result.note || "";
+        }
+      }
+      closeModal();
+      renderRepository();
+      showToast(result.note ? "备注已保存" : "备注已清除");
+    } catch (error) {
+      showToast(error.message, "error");
+    }
+  }
+
+  function deleteRepositoryLocal(host, path) {
+    confirmDialog(
+      "删除模型权重",
+      `确认删除节点 ${host || "HEAD"} 上的模型目录？\n${path}\n此操作会递归删除目录，无法撤销。`,
+      "确认删除",
+      async () => {
+        try {
+          await api("/api/model/repository/local/delete", {
+            method: "POST",
+            body: {
+              target_host: host,
+              target_port: state.repository.settings?.default_port || 22,
+              target_user: state.repository.settings?.default_user || "",
+              path,
+            },
+          });
+          state.repository.localModels = (state.repository.localModels || []).filter(
+            (model) => model.path !== path,
+          );
+          closeModal();
+          renderRepository();
+          showToast("模型权重目录已删除");
+        } catch (error) {
+          showToast(error.message, "error");
+        }
+      },
+      true,
+    );
   }
 
   async function repositoryTaskAction(taskId, action) {
@@ -6675,6 +6848,24 @@
         } else if (action === "repository-copy-path") {
           await navigator.clipboard.writeText(actionElement.dataset.path || "");
           showToast("模型路径已复制");
+        } else if (action === "repository-local-detail") {
+          await showRepositoryLocalDetail(
+            actionElement.dataset.host || "",
+            actionElement.dataset.path || "",
+          );
+        } else if (action === "repository-local-note") {
+          openRepositoryNote(
+            actionElement.dataset.host || "",
+            actionElement.dataset.path || "",
+            actionElement.dataset.note || "",
+          );
+        } else if (action === "repository-note-save") {
+          await saveRepositoryNote();
+        } else if (action === "repository-local-delete") {
+          deleteRepositoryLocal(
+            actionElement.dataset.host || "",
+            actionElement.dataset.path || "",
+          );
         } else if (action === "open-help") {
           openHelp(actionElement.dataset.help);
         } else if (action === "chat-send") {

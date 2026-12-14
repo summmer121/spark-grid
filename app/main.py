@@ -788,6 +788,12 @@ class SparkGridHandler(BaseHTTPRequestHandler):
             if path == "/api/model/repository/tasks":
                 self._model_repository_start(user)
                 return
+            if path == "/api/model/repository/local/detail":
+                self._model_repository_local_detail()
+                return
+            if path == "/api/model/repository/local/delete":
+                self._model_repository_local_delete(user)
+                return
             if re.fullmatch(r"/api/model/repository/tasks/[^/]+/action", path):
                 self._model_repository_action(user, path)
                 return
@@ -962,6 +968,9 @@ class SparkGridHandler(BaseHTTPRequestHandler):
             path = urllib.parse.urlparse(self.path).path
             if path == "/api/model/repository/settings":
                 self._model_repository_settings(user)
+                return
+            if path == "/api/model/repository/notes":
+                self._model_repository_note(user)
                 return
             if path == "/api/alert-rules":
                 payload = self._read_json()
@@ -1422,6 +1431,61 @@ class SparkGridHandler(BaseHTTPRequestHandler):
             self.client_address[0],
         )
         self._json({"task": task})
+
+    def _model_repository_local_detail(self) -> None:
+        payload = self._read_json(max_bytes=32_000)
+        try:
+            result = self.app.model_repository.local_detail(
+                str(payload.get("target_host") or ""),
+                int(payload.get("target_port") or 22),
+                str(payload.get("target_user") or ""),
+                str(payload.get("path") or ""),
+            )
+        except (RepositoryError, ValueError, ModelControlError) as exc:
+            self._error(400, str(exc))
+            return
+        self._json(result)
+
+    def _model_repository_local_delete(self, user: dict[str, Any]) -> None:
+        payload = self._read_json(max_bytes=32_000)
+        try:
+            result = self.app.model_repository.delete_local(
+                str(payload.get("target_host") or ""),
+                int(payload.get("target_port") or 22),
+                str(payload.get("target_user") or ""),
+                str(payload.get("path") or ""),
+            )
+        except (RepositoryError, ValueError, ModelControlError) as exc:
+            self._error(400, str(exc))
+            return
+        self.app.db.add_audit(
+            user,
+            "model.repository.delete",
+            str(payload.get("target_host") or "head"),
+            str(payload.get("path") or ""),
+            self.client_address[0],
+        )
+        self._json(result)
+
+    def _model_repository_note(self, user: dict[str, Any]) -> None:
+        payload = self._read_json(max_bytes=16_000)
+        try:
+            result = self.app.model_repository.save_note(
+                str(payload.get("target_host") or ""),
+                str(payload.get("path") or ""),
+                str(payload.get("note") or ""),
+            )
+        except (RepositoryError, ValueError) as exc:
+            self._error(400, str(exc))
+            return
+        self.app.db.add_audit(
+            user,
+            "model.repository.note",
+            str(payload.get("path") or ""),
+            "updated",
+            self.client_address[0],
+        )
+        self._json(result)
 
     def _create_node(self, user: dict[str, Any]) -> None:
         config = self.app.config.current()

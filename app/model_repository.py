@@ -29,6 +29,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "modelscope_endpoint": "https://www.modelscope.cn",
     "hf_cli": "hf",
     "modelscope_cli": "modelscope",
+    "default_host": "",
+    "default_port": 22,
+    "default_user": "",
     "default_path": "/models",
     "allowed_roots": ["/models", "/home/spark/models", "/home/summer/models"],
     "scan_roots": ["/models", "/home/spark/models", "/home/summer/models"],
@@ -127,6 +130,78 @@ for root in roots:
         })
         dirs[:] = []
 print(json.dumps(result, ensure_ascii=False))
+"""
+
+REMOTE_DETAIL_SCRIPT = r"""
+import base64
+import json
+import os
+import sys
+
+payload = json.loads(base64.b64decode(sys.argv[1]))
+path = os.path.realpath(payload["path"])
+roots = [os.path.realpath(root) for root in payload.get("roots", [])]
+if not any(path == root or path.startswith(root + os.sep) for root in roots):
+    print(json.dumps({"error": "path outside allowed roots"}))
+    raise SystemExit(2)
+if not os.path.isdir(path):
+    print(json.dumps({"error": "path not found"}))
+    raise SystemExit(3)
+files = []
+total = 0
+for root, _, names in os.walk(path):
+    for name in names:
+        full = os.path.join(root, name)
+        try:
+            size = os.path.getsize(full)
+        except OSError:
+            size = 0
+        total += size
+        files.append({
+            "name": os.path.relpath(full, path),
+            "size": size,
+        })
+config = {}
+try:
+    with open(os.path.join(path, "config.json"), encoding="utf-8") as handle:
+        config = json.load(handle)
+except (OSError, ValueError):
+    pass
+print(json.dumps({
+    "path": path,
+    "size": total,
+    "files": sorted(files, key=lambda item: item["name"])[:500],
+    "config": config,
+}, ensure_ascii=False))
+"""
+
+REMOTE_DELETE_SCRIPT = r"""
+import base64
+import json
+import os
+import shutil
+import sys
+
+payload = json.loads(base64.b64decode(sys.argv[1]))
+path = os.path.realpath(payload["path"])
+roots = [os.path.realpath(root) for root in payload.get("roots", [])]
+if not any(path == root or path.startswith(root + os.sep) for root in roots):
+    print(json.dumps({"error": "path outside allowed roots"}))
+    raise SystemExit(2)
+if not os.path.isdir(path):
+    print(json.dumps({"error": "path not found"}))
+    raise SystemExit(3)
+names = set(os.listdir(path))
+markers = {"config.json", "model_index.json", "tokenizer.json", "tokenizer_config.json"}
+has_model = bool(names & markers) or any(
+    name.lower().endswith((".safetensors", ".gguf", ".bin"))
+    for name in names
+)
+if not has_model:
+    print(json.dumps({"error": "directory is not a detected model"}))
+    raise SystemExit(4)
+shutil.rmtree(path)
+print(json.dumps({"ok": True, "path": path}, ensure_ascii=False))
 """
 
 
@@ -315,6 +390,14 @@ class ModelRepository:
                 result[key] = DEFAULT_SETTINGS[key]
         for key in ("hf_cli", "modelscope_cli", "default_path"):
             result[key] = str(result.get(key) or DEFAULT_SETTINGS[key]).strip()
+        result["default_host"] = str(result.get("default_host") or "").strip()
+        result["default_user"] = str(result.get("default_user") or "").strip()
+        try:
+            result["default_port"] = max(
+                1, min(65535, int(result.get("default_port") or 22))
+            )
+        except (TypeError, ValueError):
+            result["default_port"] = 22
         return result
 
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -337,6 +420,10 @@ class ModelRepository:
         if "max_parallel_tasks" in values:
             values["max_parallel_tasks"] = max(
                 1, min(4, int(values["max_parallel_tasks"]))
+            )
+        if "default_port" in values:
+            values["default_port"] = max(
+                1, min(65535, int(values["default_port"]))
             )
         current.update(values)
         self.db.update_settings({SETTINGS_KEY: current})
@@ -506,7 +593,10 @@ class ModelRepository:
         settings = self.settings()
         roots = roots or settings["scan_roots"]
         roots = [_safe_path(root, settings["allowed_roots"]) for root in roots]
-        node = self._node(host or self.control._head()["host"], port, user)
+        selected_host = host or settings.get("default_host") or self.control._head()["host"]
+        selected_port = port or int(settings.get("default_port") or 22)
+        selected_user = user or str(settings.get("default_user") or "")
+        node = self._node(selected_host, selected_port, selected_user)
         payload = base64.b64encode(json.dumps({"roots": roots}).encode()).decode()
         script = base64.b64encode(REMOTE_SCAN_SCRIPT.encode()).decode()
         python = shlex.split(str(self.config.current().ssh_remote_python or "python3"))
@@ -518,6 +608,13 @@ class ModelRepository:
             raise RepositoryError("节点扫描返回格式无效") from exc
         if not isinstance(result, dict):
             raise RepositoryError("节点扫描返回格式无效")
+        notes = self.notes()
+        for model in result.get("models") or []:
+            if not isinstance(model, dict):
+                continue
+            model["host"] = selected_host
+            note = notes.get(f"{selected_host}:{model.get('path', '')}") or {}
+            model["note"] = str(note.get("note") or "")
         return result
 
     def _download_command(self, source: str, repo_id: str, target: str, revision: str) -> list[str]:
@@ -580,11 +677,19 @@ class ModelRepository:
             str(payload.get("target_path") or settings["default_path"]),
             settings["allowed_roots"],
         )
-        target_host = str(payload.get("target_host") or "").strip()
+        target_host = str(
+            payload.get("target_host") or settings.get("default_host") or ""
+        ).strip()
         if not target_host:
             target_host = self.control._head()["host"]
-        port = int(payload.get("target_port") or self.config.current().ssh_port)
-        target_user = str(payload.get("target_user") or "").strip()
+        port = int(
+            payload.get("target_port")
+            or settings.get("default_port")
+            or self.config.current().ssh_port
+        )
+        target_user = str(
+            payload.get("target_user") or settings.get("default_user") or ""
+        ).strip()
         revision = str(payload.get("revision") or "").strip()
         endpoint = self._endpoint(source, payload.get("endpoint"))
         node = self._node(target_host, port, target_user)
@@ -664,6 +769,98 @@ echo $!
             self._threads[task_id] = thread
         thread.start()
         return self.db.get_model_download_task(task_id) or task
+
+    def _remote_json(
+        self,
+        node: dict[str, Any],
+        script: str,
+        payload: dict[str, Any],
+        timeout: float = 60,
+    ) -> dict[str, Any]:
+        script64 = base64.b64encode(script.encode()).decode()
+        payload64 = base64.b64encode(json.dumps(payload).encode()).decode()
+        python = shlex.split(str(self.config.current().ssh_remote_python or "python3"))
+        command = (
+            f"echo {shlex.quote(script64)} | base64 -d | "
+            f"{shlex.join(python)} - {shlex.quote(payload64)}"
+        )
+        output = self._run(node, ["bash", "-lc", command], timeout=timeout)
+        try:
+            result = json.loads(output.strip().splitlines()[-1])
+        except (ValueError, IndexError) as exc:
+            raise RepositoryError("节点返回格式无效") from exc
+        if not isinstance(result, dict):
+            raise RepositoryError("节点返回格式无效")
+        if result.get("error"):
+            raise RepositoryError(str(result["error"]))
+        return result
+
+    def notes(self) -> dict[str, Any]:
+        value = self.db.get_settings().get("model_repository_notes")
+        return value if isinstance(value, dict) else {}
+
+    def save_note(self, host: str, path: str, note: str) -> dict[str, Any]:
+        seeded = self.settings()
+        normalized = _safe_path(path, seeded["allowed_roots"])
+        key = f"{host or 'head'}:{normalized}"
+        values = self.notes()
+        text = str(note or "").strip()[:2000]
+        if text:
+            values[key] = {
+                "note": text,
+                "updated_at": int(time.time()),
+            }
+        else:
+            values.pop(key, None)
+        self.db.update_settings({"model_repository_notes": values})
+        return {"key": key, "note": text}
+
+    def local_detail(
+        self,
+        host: str,
+        port: int = 22,
+        user: str = "",
+        path: str = "",
+    ) -> dict[str, Any]:
+        settings = self.settings()
+        normalized = _safe_path(path, settings["allowed_roots"])
+        node = self._node(
+            host or settings.get("default_host") or self.control._head()["host"],
+            port or int(settings.get("default_port") or 22),
+            user or str(settings.get("default_user") or ""),
+        )
+        result = self._remote_json(
+            node,
+            REMOTE_DETAIL_SCRIPT,
+            {"path": normalized, "roots": settings["allowed_roots"]},
+        )
+        note = self.notes().get(f"{host or 'head'}:{normalized}", {})
+        result["note"] = str(note.get("note") or "")
+        return result
+
+    def delete_local(
+        self,
+        host: str,
+        port: int = 22,
+        user: str = "",
+        path: str = "",
+    ) -> dict[str, Any]:
+        settings = self.settings()
+        normalized = _safe_path(path, settings["allowed_roots"])
+        node = self._node(
+            host or settings.get("default_host") or self.control._head()["host"],
+            port or int(settings.get("default_port") or 22),
+            user or str(settings.get("default_user") or ""),
+        )
+        result = self._remote_json(
+            node,
+            REMOTE_DELETE_SCRIPT,
+            {"path": normalized, "roots": settings["allowed_roots"]},
+        )
+        values = self.notes()
+        values.pop(f"{host or 'head'}:{normalized}", None)
+        self.db.update_settings({"model_repository_notes": values})
+        return result
 
     def tasks(self, limit: int = 50) -> list[dict[str, Any]]:
         return self.db.list_model_download_tasks(limit)

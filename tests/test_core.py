@@ -1230,7 +1230,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.6.1")
+        self.assertEqual(info["version"], "0.6.2")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)
@@ -1734,6 +1734,24 @@ class HttpIntegrationTests(unittest.TestCase):
         status, tasks = self.request("/api/model/repository/tasks")
         self.assertEqual(status, 200)
         self.assertEqual(tasks["tasks"], [])
+
+        status, note = self.request(
+            "/api/model/repository/notes",
+            "PATCH",
+            {
+                "target_host": "192.0.2.10",
+                "path": "/models/demo",
+                "note": "production",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(note["note"], "production")
+        self.assertEqual(
+            self.application.db.get_settings()["model_repository_notes"][
+                "192.0.2.10:/models/demo"
+            ]["note"],
+            "production",
+        )
 
 
 class ModelAIGCValidationTests(unittest.TestCase):
