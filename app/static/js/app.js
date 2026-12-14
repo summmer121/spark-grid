@@ -87,6 +87,9 @@
       localModels: null,
       searchSource: "huggingface",
       query: "",
+      filterQuery: "",
+      visibility: "all",
+      hideDownloading: false,
       scanHost: "",
       scanPort: 22,
       scanUser: "",
@@ -5093,7 +5096,7 @@
     `;
   }
 
-  function renderRepository() {
+  function renderRepositoryLegacy() {
     const repo = state.repository;
     if (!repo.settings) {
       $("#content").innerHTML = `
@@ -5170,6 +5173,229 @@
     refreshIcons($("#content"));
   }
 
+  function repositoryModelIcon(model) {
+    const tags = (model.tags || []).join(" ").toLowerCase();
+    if (tags.includes("image") || tags.includes("diffusers")) return "image";
+    if (tags.includes("vision") || tags.includes("multimodal")) return "scan-eye";
+    if (tags.includes("audio") || tags.includes("tts")) return "audio-lines";
+    if (model.local) return "folder-open";
+    return "brain-circuit";
+  }
+
+  function repositoryModelsForCards() {
+    const repo = state.repository;
+    const activeRepos = new Set(
+      (repo.tasks || [])
+        .filter((task) => ["running", "starting", "paused"].includes(task.status))
+        .map((task) => task.repo_id),
+    );
+    const remote = (repo.results || []).map((model) => ({
+      ...model,
+      local: false,
+      source_label:
+        model.source === "modelscope" ? "ModelScope" : "HuggingFace",
+    }));
+    const local = (repo.localModels || []).map((model) => ({
+      ...model,
+      repo_id: model.path || model.repo_id || model.name,
+      source: "local",
+      source_label: "本地扫描",
+      local: true,
+    }));
+    const seen = new Set();
+    let models = [...remote, ...local].filter((model) => {
+      const key = `${model.source}:${model.repo_id}:${model.path || ""}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    if (repo.visibility === "remote") models = models.filter((model) => !model.local);
+    if (repo.visibility === "local") models = models.filter((model) => model.local);
+    if (repo.hideDownloading) {
+      models = models.filter((model) => !activeRepos.has(model.repo_id));
+    }
+    const query = String(repo.filterQuery || "").trim().toLowerCase();
+    if (query) {
+      models = models.filter((model) =>
+        [model.name, model.repo_id, model.path, ...(model.tags || [])]
+          .join(" ")
+          .toLowerCase()
+          .includes(query),
+      );
+    }
+    return { models, activeRepos };
+  }
+
+  function repositoryCardHtml(model, activeRepos) {
+    const tags = (model.tags || []).slice(0, 8);
+    const activeTask = (state.repository.tasks || []).find(
+      (task) =>
+        task.repo_id === model.repo_id &&
+        ["running", "starting", "paused"].includes(task.status),
+    );
+    const statusLabel = activeTask
+      ? repositoryTaskStatus(activeTask).label
+      : model.local
+        ? "本地模型"
+        : "可下载";
+    const action = model.local
+      ? `<button class="button secondary compact" data-action="repository-copy-path" data-path="${escapeHtml(model.path || "")}">${icon("copy")}<span>复制路径</span></button>`
+      : `<button class="button primary-button compact" data-action="repository-download" data-repo="${escapeHtml(model.repo_id || "")}">${icon("download")}<span>下载</span></button>`;
+    return `
+      <article class="repository-card ${activeRepos.has(model.repo_id) ? "is-downloading" : ""}">
+        <span class="repository-card-badge">${model.local ? "本地" : "公有"}</span>
+        <div class="repository-card-head">
+          <span class="repository-card-icon">${icon(repositoryModelIcon(model))}</span>
+          <div>
+            <strong title="${escapeHtml(model.name || model.repo_id || "")}">${escapeHtml(model.name || model.repo_id || "")}</strong>
+            <span>${escapeHtml(model.repo_id || model.path || "")}</span>
+          </div>
+        </div>
+        <div class="repository-card-meta">
+          <span>${escapeHtml(statusLabel)}</span>
+          <span>${model.size ? formatBytes(model.size) : "大小未知"}</span>
+        </div>
+        <div class="repository-tags">
+          ${tags.length ? tags.map((tag) => `<span>${escapeHtml(tag)}</span>`).join("") : '<span>等待元数据</span>'}
+        </div>
+        <div class="repository-card-specs">
+          <div><span>文件</span><strong>${model.file_count != null ? formatNumber(model.file_count, 0) : "—"}</strong></div>
+          <div><span>大小</span><strong>${model.size ? formatBytes(model.size) : "—"}</strong></div>
+          <div><span>许可</span><strong>${escapeHtml(model.license || "—")}</strong></div>
+        </div>
+        <div class="repository-card-foot">
+          <div><span>${escapeHtml(model.author || model.source_label || "")}</span><small>${escapeHtml(model.source_label || "")}</small></div>
+          <div class="repository-card-actions">${action}</div>
+        </div>
+      </article>
+    `;
+  }
+
+  function renderRepository() {
+    const repo = state.repository;
+    if (!repo.settings) {
+      $("#content").innerHTML = `
+        ${pageHead("模型仓库", "正在读取仓库配置", `<button class="button secondary compact" data-action="repository-refresh">${icon("refresh-cw")}<span>刷新</span></button>`, "model-repository")}
+        <div class="panel"><div class="empty-state"><div class="empty-state-icon">${icon("loader-circle", "spin")}</div><strong>正在连接模型仓库服务</strong></div></div>
+      `;
+      refreshIcons($("#content"));
+      return;
+    }
+    const { models, activeRepos } = repositoryModelsForCards();
+    const activeTasks = (repo.tasks || []).filter((task) =>
+      ["running", "starting", "paused"].includes(task.status),
+    );
+    const activeTasksHtml = activeTasks.length
+      ? `
+        <section class="repository-active-tasks">
+          <div class="repository-panel-head"><h3>下载中 <small>ACTIVE DOWNLOADS</small></h3><span>${activeTasks.length} 个任务</span></div>
+          <div class="repository-tasks">${activeTasks.map(repositoryTaskHtml).join("")}</div>
+        </section>
+      `
+      : "";
+    const cardsHtml = models.length
+      ? models.map((model) => repositoryCardHtml(model, activeRepos)).join("")
+      : `
+        <div class="repository-grid-empty">
+          ${icon("package-search")}
+          <strong>${repo.results.length || repo.localModels?.length ? "没有符合筛选条件的模型" : "还没有模型"}</strong>
+          <span>点击“添加下载”查询在线模型，或扫描现有模型目录。</span>
+          <div>
+            <button class="button primary-button compact" data-action="repository-register">${icon("plus")}<span>添加下载</span></button>
+            <button class="button secondary compact" data-action="repository-scan-modal">${icon("radar")}<span>扫描现有模型</span></button>
+          </div>
+        </div>
+      `;
+    $("#content").innerHTML = `
+      ${pageHead(
+        "模型仓库",
+        `在线模型 ${repo.results.length} 个 · 本地模型 ${repo.localModels?.length || 0} 个 · 运行任务 ${activeTasks.length} 个`,
+        `<button class="button secondary compact" data-action="repository-settings">${icon("settings-2")}<span>源与目录</span></button>`,
+        "model-repository",
+      )}
+      <section class="repository-hero">
+        <div class="repository-hero-actions">
+          <button class="button primary-button" data-action="repository-register">${icon("plus")}<span>添加下载</span></button>
+          <button class="button secondary compact" data-action="repository-scan-modal">${icon("radar")}<span>扫描现有</span></button>
+        </div>
+        <div class="repository-filterbar">
+          <label class="repository-toggle">
+            <input type="checkbox" id="repositoryHideDownloading" ${repo.hideDownloading ? "checked" : ""}>
+            <span>隐藏下载中</span>
+          </label>
+          <select class="select compact-select" id="repositoryVisibility">
+            <option value="all" ${repo.visibility === "all" ? "selected" : ""}>全部模型</option>
+            <option value="remote" ${repo.visibility === "remote" ? "selected" : ""}>在线模型</option>
+            <option value="local" ${repo.visibility === "local" ? "selected" : ""}>本地模型</option>
+          </select>
+          <div class="repository-filter-search">
+            <input class="text-input" id="repositoryFilterQuery" value="${escapeHtml(repo.filterQuery || "")}" placeholder="按名称或标签筛选">
+            <button class="icon-button subtle" data-action="repository-filter-search" title="筛选">${icon("search")}</button>
+          </div>
+          <button class="icon-button subtle" data-action="repository-refresh" title="刷新">${icon("refresh-cw")}</button>
+        </div>
+      </section>
+      ${activeTasksHtml}
+      <section class="repository-card-grid">${cardsHtml}</section>
+    `;
+    refreshIcons($("#content"));
+  }
+
+  function openRepositoryRegisterModal() {
+    openModal(`
+      <div class="modal">
+        <div class="modal-head"><h3>添加下载</h3><button class="icon-button subtle" data-action="close-modal">${icon("x")}</button></div>
+        <div class="modal-body">
+          <div class="repository-register-copy">输入 HuggingFace 或 ModelScope 的模型 ID / URL，查询元数据后进入下载设置。</div>
+          <div class="form-grid">
+            <label class="field"><span>下载源</span><select class="select" id="repositoryRegisterSource"><option value="huggingface">HuggingFace</option><option value="modelscope">ModelScope</option></select></label>
+            <label class="field"><span>模型 ID / URL</span><input class="text-input" id="repositoryRegisterQuery" placeholder="organization/model"></label>
+          </div>
+        </div>
+        <div class="modal-foot"><button class="button secondary" data-action="close-modal">取消</button><button class="button primary-button" data-action="repository-register-search">${icon("search")}<span>查询模型</span></button></div>
+      </div>
+    `);
+  }
+
+  function openRepositorySettingsModal() {
+    const settings = state.repository.settings || {};
+    openModal(`
+      <div class="modal wide">
+        <div class="modal-head"><h3>源与下载目录</h3><button class="icon-button subtle" data-action="close-modal">${icon("x")}</button></div>
+        <div class="modal-body">
+          <div class="form-grid">
+            <label class="field"><span>HuggingFace 镜像</span><input class="text-input" id="repositoryHfEndpoint" value="${escapeHtml(settings.hf_endpoint || "")}"></label>
+            <label class="field"><span>ModelScope 地址</span><input class="text-input" id="repositoryMsEndpoint" value="${escapeHtml(settings.modelscope_endpoint || "")}"></label>
+            <label class="field"><span>HF CLI</span><input class="text-input" id="repositoryHfCli" value="${escapeHtml(settings.hf_cli || "")}"></label>
+            <label class="field"><span>ModelScope CLI</span><input class="text-input" id="repositoryMsCli" value="${escapeHtml(settings.modelscope_cli || "")}"></label>
+            <label class="field full"><span>默认保存路径</span><input class="text-input" id="repositoryDefaultPath" value="${escapeHtml(settings.default_path || "/models")}"></label>
+            <label class="field full"><span>允许的模型根目录（每行一个）</span><textarea class="textarea repository-roots" id="repositoryAllowedRoots">${escapeHtml((settings.allowed_roots || []).join("\n"))}</textarea></label>
+            <label class="field full"><span>扫描根目录（每行一个）</span><textarea class="textarea repository-roots" id="repositoryScanRoots">${escapeHtml((settings.scan_roots || []).join("\n"))}</textarea></label>
+          </div>
+        </div>
+        <div class="modal-foot"><button class="button secondary" data-action="close-modal">取消</button><button class="button primary-button" data-action="repository-settings-save">${icon("save")}<span>保存设置</span></button></div>
+      </div>
+    `);
+  }
+
+  function openRepositoryScanModal() {
+    const repo = state.repository;
+    openModal(`
+      <div class="modal">
+        <div class="modal-head"><h3>扫描现有模型</h3><button class="icon-button subtle" data-action="close-modal">${icon("x")}</button></div>
+        <div class="modal-body">
+          <div class="form-grid">
+            <label class="field"><span>节点 IP / 主机名</span><input class="text-input" id="repositoryScanHost" value="${escapeHtml(repo.scanHost || "")}" placeholder="留空使用 HEAD"></label>
+            <label class="field"><span>SSH 端口</span><input class="text-input" id="repositoryScanPort" type="number" value="${escapeHtml(repo.scanPort || 22)}"></label>
+            <label class="field full"><span>SSH 用户</span><input class="text-input" id="repositoryScanUser" value="${escapeHtml(repo.scanUser || "")}" placeholder="留空使用平台默认"></label>
+          </div>
+          <div class="repository-hint">扫描使用“源与目录”中的扫描根目录。</div>
+        </div>
+        <div class="modal-foot"><button class="button secondary" data-action="close-modal">取消</button><button class="button primary-button" data-action="repository-scan">${icon("radar")}<span>开始扫描</span></button></div>
+      </div>
+    `);
+  }
+
   async function loadRepository() {
     const repo = state.repository;
     try {
@@ -5208,9 +5434,12 @@
     }, 2000);
   }
 
-  async function searchRepositoryModels() {
-    const source = $("#repositorySource")?.value || "huggingface";
-    const query = String($("#repositoryQuery")?.value || "").trim();
+  async function searchRepositoryModels(sourceArg = "", queryArg = "") {
+    const source =
+      sourceArg || $("#repositorySource")?.value || state.repository.searchSource || "huggingface";
+    const query = String(
+      queryArg || $("#repositoryQuery")?.value || state.repository.query || "",
+    ).trim();
     if (!query) {
       showToast("请输入模型 ID 或关键词", "error");
       return;
@@ -5223,10 +5452,21 @@
         body: { source, query },
       });
       state.repository.results = result.items || [];
+      if ($(".modal")) closeModal();
       renderRepository();
+      if (!state.repository.results.length) {
+        showToast("没有查询到模型，请检查模型 ID 或源地址");
+      }
     } catch (error) {
       showToast(error.message, "error");
     }
+  }
+
+  async function repositoryRegisterSearch() {
+    await searchRepositoryModels(
+      $("#repositoryRegisterSource")?.value || "huggingface",
+      $("#repositoryRegisterQuery")?.value || "",
+    );
   }
 
   async function saveRepositorySettings() {
@@ -5252,6 +5492,7 @@
         },
       });
       state.repository.settings = result.settings || {};
+      if ($(".modal")) closeModal();
       showToast("模型仓库设置已保存");
       renderRepository();
     } catch (error) {
@@ -5274,6 +5515,7 @@
       });
       state.repository.localModels = result.models || [];
       state.repository.storage = result.storage || [];
+      if ($(".modal")) closeModal();
       renderRepository();
     } catch (error) {
       showToast(error.message, "error");
@@ -6398,8 +6640,20 @@
           askModelServiceAction("switch", actionElement.dataset.unit);
         } else if (action === "repository-refresh") {
           await loadRepository();
+        } else if (action === "repository-settings") {
+          openRepositorySettingsModal();
+        } else if (action === "repository-register") {
+          openRepositoryRegisterModal();
+        } else if (action === "repository-register-search") {
+          await repositoryRegisterSearch();
+        } else if (action === "repository-scan-modal") {
+          openRepositoryScanModal();
         } else if (action === "repository-search") {
           await searchRepositoryModels();
+        } else if (action === "repository-filter-search") {
+          state.repository.filterQuery =
+            $("#repositoryFilterQuery")?.value || "";
+          renderRepository();
         } else if (action === "repository-settings-save") {
           await saveRepositorySettings();
         } else if (action === "repository-scan") {
@@ -6418,6 +6672,9 @@
           );
         } else if (action === "repository-task-log") {
           await showRepositoryTaskLog(actionElement.dataset.id);
+        } else if (action === "repository-copy-path") {
+          await navigator.clipboard.writeText(actionElement.dataset.path || "");
+          showToast("模型路径已复制");
         } else if (action === "open-help") {
           openHelp(actionElement.dataset.help);
         } else if (action === "chat-send") {
@@ -6573,6 +6830,12 @@
         state.modelRank = target.value;
         state.modelLogs = [];
         loadModelLogs();
+      } else if (target.id === "repositoryVisibility") {
+        state.repository.visibility = target.value;
+        renderRepository();
+      } else if (target.id === "repositoryHideDownloading") {
+        state.repository.hideDownloading = target.checked;
+        renderRepository();
       } else if (target.id === "scanInterface") {
         state.scanInterface = target.value;
       }
@@ -6594,6 +6857,15 @@
         const position = event.target.selectionStart;
         renderModelLogs();
         const input = $("#modelLogSearch");
+        if (input) {
+          input.focus();
+          input.setSelectionRange(position, position);
+        }
+      } else if (event.target.id === "repositoryFilterQuery") {
+        state.repository.filterQuery = event.target.value;
+        const position = event.target.selectionStart;
+        renderRepository();
+        const input = $("#repositoryFilterQuery");
         if (input) {
           input.focus();
           input.setSelectionRange(position, position);
