@@ -960,10 +960,14 @@ rm -f {shlex.quote(remote_bundle)}
             self._threads.pop(task_id, None)
 
     def _scan_after_download(self, host: str, port: int, user: str) -> None:
-        try:
-            self.scan(host, port, user)
-        except Exception:
-            return
+        for delay in (0, 5, 15):
+            if delay:
+                time.sleep(delay)
+            try:
+                self.scan(host, port, user)
+                return
+            except Exception:
+                continue
 
     def start(self) -> None:
         """Resume monitoring of downloads that survived a webserver restart."""

@@ -499,6 +499,21 @@ class ModelRepositoryTests(unittest.TestCase):
             repo.task_action("download-2", "cancel")
         repo.db.update_model_download_task.assert_not_called()
 
+    def test_post_download_scan_retries_transient_failures(self) -> None:
+        repo = ModelRepository.__new__(ModelRepository)
+        repo.scan = Mock(
+            side_effect=[
+                RepositoryError("temporary ssh failure"),
+                {"models": [{"name": "downloaded-model"}]},
+            ]
+        )
+        with patch("app.model_repository.time.sleep") as sleep:
+            repo._scan_after_download("192.0.2.14", 22, "summer")
+
+        self.assertEqual(repo.scan.call_count, 2)
+        repo.scan.assert_called_with("192.0.2.14", 22, "summer")
+        sleep.assert_called_once_with(5)
+
 
 class DeploymentConfigTests(unittest.TestCase):
     @staticmethod
@@ -1295,7 +1310,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.6.10")
+        self.assertEqual(info["version"], "0.6.11")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)
