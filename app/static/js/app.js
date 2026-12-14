@@ -5424,7 +5424,7 @@
           </div>
           <div class="repository-hint">扫描使用“源与目录”中的扫描根目录。</div>
         </div>
-        <div class="modal-foot"><button class="button secondary" data-action="close-modal">取消</button><button class="button primary-button" data-action="repository-scan">${icon("radar")}<span>开始扫描</span></button></div>
+        <div class="modal-foot"><button class="button ghost" data-action="repository-cli-install">${icon("download")}<span>安装/修复下载 CLI</span></button><button class="button secondary" data-action="close-modal">取消</button><button class="button primary-button" data-action="repository-scan">${icon("radar")}<span>开始扫描</span></button></div>
       </div>
     `);
   }
@@ -5597,6 +5597,28 @@
       renderRepository();
     } catch (error) {
       showToast(error.message, "error");
+    }
+  }
+
+  async function installRepositoryCli(button) {
+    const targetHost = String($("#repositoryScanHost")?.value || "").trim();
+    const targetPort = Number($("#repositoryScanPort")?.value || 22);
+    const targetUser = String($("#repositoryScanUser")?.value || "").trim();
+    setButtonBusy(button, true, "准备离线包");
+    try {
+      await api("/api/model/repository/cli/install", {
+        method: "POST",
+        body: {
+          target_host: targetHost,
+          target_port: targetPort,
+          target_user: targetUser,
+        },
+      });
+      showToast("下载 CLI 安装完成，无需目标节点联网");
+    } catch (error) {
+      showToast(error.message, "error");
+    } finally {
+      setButtonBusy(button, false);
     }
   }
 
@@ -6849,6 +6871,8 @@
           await saveRepositorySettings();
         } else if (action === "repository-scan") {
           await scanRepositoryModels();
+        } else if (action === "repository-cli-install") {
+          await installRepositoryCli(actionElement);
         } else if (action === "repository-download") {
           const model = state.repository.results.find(
             (item) => String(item.repo_id) === String(actionElement.dataset.repo),

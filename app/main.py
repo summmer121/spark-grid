@@ -794,6 +794,9 @@ class SparkGridHandler(BaseHTTPRequestHandler):
             if path == "/api/model/repository/local/delete":
                 self._model_repository_local_delete(user)
                 return
+            if path == "/api/model/repository/cli/install":
+                self._model_repository_cli_install(user)
+                return
             if re.fullmatch(r"/api/model/repository/tasks/[^/]+/action", path):
                 self._model_repository_action(user, path)
                 return
@@ -1483,6 +1486,26 @@ class SparkGridHandler(BaseHTTPRequestHandler):
             "model.repository.note",
             str(payload.get("path") or ""),
             "updated",
+            self.client_address[0],
+        )
+        self._json(result)
+
+    def _model_repository_cli_install(self, user: dict[str, Any]) -> None:
+        payload = self._read_json(max_bytes=16_000)
+        try:
+            result = self.app.model_repository.install_cli(
+                str(payload.get("target_host") or ""),
+                int(payload.get("target_port") or 22),
+                str(payload.get("target_user") or ""),
+            )
+        except (RepositoryError, ValueError, ModelControlError) as exc:
+            self._error(502, str(exc))
+            return
+        self.app.db.add_audit(
+            user,
+            "model.repository.cli_install",
+            str(payload.get("target_host") or "head"),
+            "user-level offline CLI",
             self.client_address[0],
         )
         self._json(result)

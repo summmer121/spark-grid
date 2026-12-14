@@ -5,16 +5,21 @@ from __future__ import annotations
 import base64
 import json
 import os
+import platform
 import posixpath
 import re
 import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .command_line import parse_command
@@ -367,6 +372,7 @@ class ModelRepository:
         self.config = config
         self.control = control
         self._lock = threading.Lock()
+        self._bundle_lock = threading.Lock()
         self._threads: dict[str, threading.Thread] = {}
 
     def settings(self) -> dict[str, Any]:
@@ -457,6 +463,170 @@ class ModelRepository:
             return run_remote_command(node, self.config.current(), args, timeout=timeout)
         except SSHError as exc:
             raise RepositoryError(str(exc)) from exc
+
+    def _ensure_cli_bundle(self) -> Path:
+        data_dir = Path(self.config.current().data_dir)
+        bundle_dir = data_dir / "model-cli-bundles"
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        machine = platform.machine().lower()
+        python_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+        bundle_path = bundle_dir / f"model-cli-linux-{machine}-{python_tag}.tar.gz"
+        with self._bundle_lock:
+            if bundle_path.is_file() and bundle_path.stat().st_size > 0:
+                return bundle_path
+            work = bundle_dir / f".build-{uuid.uuid4().hex[:10]}"
+            site_packages = work / "site-packages"
+            bin_dir = work / "bin"
+            site_packages.mkdir(parents=True, exist_ok=True)
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            command = [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--target",
+                str(site_packages),
+                "--upgrade",
+                "--no-compile",
+                "huggingface_hub>=2.2,<3",
+                "modelscope>=1.40,<2",
+            ]
+            try:
+                completed = subprocess.run(
+                    command,
+                    text=True,
+                    capture_output=True,
+                    timeout=1200,
+                    check=False,
+                    env={**os.environ, "PIP_DISABLE_PIP_VERSION_CHECK": "1"},
+                )
+                if completed.returncode != 0:
+                    detail = (completed.stderr or completed.stdout or "").strip()
+                    raise RepositoryError(
+                        "中心端无法生成离线 CLI 包，请检查 pip/网络或预置离线包："
+                        + detail[-500:]
+                    )
+                hf_launcher = bin_dir / "hf"
+                hf_launcher.write_text(
+                    "#!/bin/sh\n"
+                    'ROOT="${HOME}/.spark-grid/model-cli"\n'
+                    'export PYTHONPATH="${ROOT}/site-packages${PYTHONPATH:+:${PYTHONPATH}}"\n'
+                    "exec python3 -c 'from huggingface_hub.cli.hf import main; main()' \"$@\"\n",
+                    encoding="utf-8",
+                )
+                ms_launcher = bin_dir / "modelscope"
+                ms_launcher.write_text(
+                    "#!/bin/sh\n"
+                    'ROOT="${HOME}/.spark-grid/model-cli"\n'
+                    'export PYTHONPATH="${ROOT}/site-packages${PYTHONPATH:+:${PYTHONPATH}}"\n'
+                    "exec python3 -c 'from modelscope_hub.cli.main import run_cmd; run_cmd()' \"$@\"\n",
+                    encoding="utf-8",
+                )
+                hf_launcher.chmod(0o755)
+                ms_launcher.chmod(0o755)
+                with tarfile.open(bundle_path, "w:gz") as archive:
+                    archive.add(site_packages, arcname="site-packages")
+                    archive.add(bin_dir, arcname="bin")
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+        return bundle_path
+
+    def _sftp_upload(
+        self, node: dict[str, Any], local_path: Path, remote_path: str
+    ) -> None:
+        try:
+            import paramiko
+        except ImportError as exc:
+            raise RepositoryError("中心端缺少 Paramiko，无法传输离线安装包") from exc
+        settings = self.config.current()
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        connect_args = {
+            "hostname": str(node["host"]),
+            "port": int(node.get("ssh_port") or settings.ssh_port),
+            "username": str(node.get("ssh_user") or settings.ssh_user),
+            "timeout": float(getattr(settings, "ssh_connect_timeout", 8)),
+            "banner_timeout": max(10.0, float(settings.ssh_timeout)),
+            "auth_timeout": max(10.0, float(settings.ssh_timeout)),
+        }
+        password = str(node.get("ssh_password") or "")
+        key_path = str(node.get("ssh_key_path") or settings.ssh_key_path or "")
+        if password:
+            connect_args["password"] = password
+        elif key_path:
+            connect_args["key_filename"] = key_path
+        try:
+            client.connect(**connect_args)
+            sftp = client.open_sftp()
+            try:
+                sftp.put(str(local_path), remote_path)
+            finally:
+                sftp.close()
+        except Exception as exc:
+            raise RepositoryError(f"离线 CLI 包传输失败: {exc}") from exc
+        finally:
+            client.close()
+
+    def install_cli(
+        self,
+        host: str = "",
+        port: int = 22,
+        user: str = "",
+    ) -> dict[str, Any]:
+        settings = self.settings()
+        target_host = host or settings.get("default_host") or self.control._head()["host"]
+        target_port = port or int(settings.get("default_port") or 22)
+        target_user = user or str(settings.get("default_user") or "")
+        node = self._node(target_host, target_port, target_user)
+        remote_info = self._run(
+            node,
+            [
+                "bash",
+                "-lc",
+                "uname -m; python3 -c 'import sys; print(f\"{sys.version_info.major}{sys.version_info.minor}\")'",
+            ],
+            timeout=20,
+        )
+        info_lines = [line.strip() for line in remote_info.splitlines() if line.strip()]
+        remote_arch = info_lines[0].lower() if info_lines else ""
+        remote_python = info_lines[1] if len(info_lines) > 1 else ""
+        local_arch = platform.machine().lower()
+        local_python = f"{sys.version_info.major}{sys.version_info.minor}"
+        if remote_arch != local_arch or remote_python != local_python:
+            raise RepositoryError(
+                f"目标节点环境 {remote_arch}/py{remote_python} 与中心端 "
+                f"{local_arch}/py{local_python} 不一致，不能复用当前离线包"
+            )
+        bundle = self._ensure_cli_bundle()
+        remote_bundle = f"/tmp/spark-grid-model-cli-{uuid.uuid4().hex[:10]}.tar.gz"
+        self._sftp_upload(node, bundle, remote_bundle)
+        script = f"""
+set -e
+ROOT="$HOME/.spark-grid/model-cli"
+STAGE="$ROOT.install-$$"
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+tar -xzf {shlex.quote(remote_bundle)} -C "$STAGE"
+rm -rf "$ROOT"
+mv "$STAGE" "$ROOT"
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$ROOT/bin/hf" "$HOME/.local/bin/hf"
+ln -sfn "$ROOT/bin/modelscope" "$HOME/.local/bin/modelscope"
+chmod +x "$ROOT/bin/hf" "$ROOT/bin/modelscope"
+"$HOME/.local/bin/hf" --help >/dev/null
+"$HOME/.local/bin/modelscope" download --help >/dev/null
+echo "CLI_ROOT:$ROOT"
+echo "HF_CLI:$HOME/.local/bin/hf"
+echo "MODELSCOPE_CLI:$HOME/.local/bin/modelscope"
+rm -f {shlex.quote(remote_bundle)}
+"""
+        output = self._run(node, ["bash", "-lc", script], timeout=1200)
+        return {
+            "ok": True,
+            "host": target_host,
+            "bundle": str(bundle),
+            "output": output[-2000:],
+        }
 
     def _json_http(self, url: str) -> Any:
         request = urllib.request.Request(url, headers={"Accept": "application/json"})
