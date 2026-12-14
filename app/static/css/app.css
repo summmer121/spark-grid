@@ -6738,6 +6738,17 @@ svg {
   font: 8px/1.3 Consolas, monospace;
 }
 
+.repository-card-progress-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.repository-card-progress-actions .button {
+  min-width: 30px;
+  padding: 2px 6px;
+}
+
 .repository-card-note {
   margin-top: 9px;
   padding: 7px 9px;

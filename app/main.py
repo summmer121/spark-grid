@@ -231,6 +231,7 @@ class SparkGridApp:
         self.collector.start()
         self.discovery.start()
         self.model_monitor.start()
+        self.model_repository.start()
 
     def stop(self) -> None:
         self.model_monitor.stop()
@@ -584,6 +585,7 @@ class SparkGridHandler(BaseHTTPRequestHandler):
                     self._json(
                         {
                             "settings": self.app.model_repository.settings(),
+                            "local_scan": self.app.model_repository.cached_scan(),
                             "sources": [
                                 {"key": "huggingface", "label": "HuggingFace"},
                                 {"key": "modelscope", "label": "ModelScope"},

@@ -24,7 +24,7 @@ from typing import Any
 
 from .command_line import parse_command
 from .model_control import ModelControlError
-from .ssh_runner import SSHError, run_remote_command
+from .ssh_runner import SSHError, _ssh_base, run_remote_command
 
 
 SETTINGS_KEY = "model_repository"
@@ -473,7 +473,14 @@ class ModelRepository:
         bundle_path = bundle_dir / f"model-cli-linux-{machine}-{python_tag}.tar.gz"
         with self._bundle_lock:
             if bundle_path.is_file() and bundle_path.stat().st_size > 0:
-                return bundle_path
+                valid = subprocess.run(
+                    ["gzip", "-t", str(bundle_path)],
+                    capture_output=True,
+                    check=False,
+                ).returncode == 0
+                if valid:
+                    return bundle_path
+                bundle_path.unlink(missing_ok=True)
             work = bundle_dir / f".build-{uuid.uuid4().hex[:10]}"
             site_packages = work / "site-packages"
             bin_dir = work / "bin"
@@ -524,9 +531,21 @@ class ModelRepository:
                 )
                 hf_launcher.chmod(0o755)
                 ms_launcher.chmod(0o755)
-                with tarfile.open(bundle_path, "w:gz") as archive:
+                temporary_bundle = bundle_path.with_name(
+                    f".{bundle_path.name}.{uuid.uuid4().hex[:8]}.tmp"
+                )
+                with tarfile.open(temporary_bundle, "w:gz") as archive:
                     archive.add(site_packages, arcname="site-packages")
                     archive.add(bin_dir, arcname="bin")
+                completed = subprocess.run(
+                    ["gzip", "-t", str(temporary_bundle)],
+                    capture_output=True,
+                    check=False,
+                )
+                if completed.returncode != 0:
+                    temporary_bundle.unlink(missing_ok=True)
+                    raise RepositoryError("生成的离线 CLI 包校验失败")
+                os.replace(temporary_bundle, bundle_path)
             finally:
                 shutil.rmtree(work, ignore_errors=True)
         return bundle_path
@@ -534,38 +553,32 @@ class ModelRepository:
     def _sftp_upload(
         self, node: dict[str, Any], local_path: Path, remote_path: str
     ) -> None:
-        try:
-            import paramiko
-        except ImportError as exc:
-            raise RepositoryError("中心端缺少 Paramiko，无法传输离线安装包") from exc
         settings = self.config.current()
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        connect_args = {
-            "hostname": str(node["host"]),
-            "port": int(node.get("ssh_port") or settings.ssh_port),
-            "username": str(node.get("ssh_user") or settings.ssh_user),
-            "timeout": float(getattr(settings, "ssh_connect_timeout", 8)),
-            "banner_timeout": max(10.0, float(settings.ssh_timeout)),
-            "auth_timeout": max(10.0, float(settings.ssh_timeout)),
-        }
-        password = str(node.get("ssh_password") or "")
-        key_path = str(node.get("ssh_key_path") or settings.ssh_key_path or "")
-        if password:
-            connect_args["password"] = password
-        elif key_path:
-            connect_args["key_filename"] = key_path
         try:
-            client.connect(**connect_args)
-            sftp = client.open_sftp()
-            try:
-                sftp.put(str(local_path), remote_path)
-            finally:
-                sftp.close()
+            command = _ssh_base(
+                settings,
+                str(node["host"]),
+                int(node.get("ssh_port") or settings.ssh_port),
+                str(node.get("ssh_user") or settings.ssh_user),
+                str(node.get("ssh_key_path") or settings.ssh_key_path or ""),
+            ) + [f"cat > {shlex.quote(remote_path)}"]
+            with local_path.open("rb") as source:
+                completed = subprocess.run(
+                    command,
+                    stdin=source,
+                    capture_output=True,
+                    timeout=600,
+                    check=False,
+                )
+            if completed.returncode != 0:
+                detail = (completed.stderr or completed.stdout or b"").decode(
+                    "utf-8", "replace"
+                )
+                raise RepositoryError(detail[-500:] or "SSH 文件传输失败")
+        except RepositoryError:
+            raise
         except Exception as exc:
             raise RepositoryError(f"离线 CLI 包传输失败: {exc}") from exc
-        finally:
-            client.close()
 
     def install_cli(
         self,
@@ -785,6 +798,16 @@ rm -f {shlex.quote(remote_bundle)}
             model["host"] = selected_host
             note = notes.get(f"{selected_host}:{model.get('path', '')}") or {}
             model["note"] = str(note.get("note") or "")
+        cache = {
+            "host": selected_host,
+            "port": selected_port,
+            "user": selected_user,
+            "roots": roots,
+            "models": result.get("models") or [],
+            "storage": result.get("storage") or [],
+            "generated_at": int(time.time()),
+        }
+        self.db.update_settings({"model_repository_local_cache": cache})
         return result
 
     def _download_command(self, source: str, repo_id: str, target: str, revision: str) -> list[str]:
@@ -815,9 +838,15 @@ rm -f {shlex.quote(remote_bundle)}
 
     def _monitor(self, task_id: str, node: dict[str, Any], state_path: str) -> None:
         while True:
+            current = self.db.get_model_download_task(task_id)
+            current_status = str((current or {}).get("status") or "")
+            if current_status == "cancelled":
+                break
             state = self._read_state(node, state_path)
             if state:
                 status = str(state.get("status") or "running")
+                if current_status == "paused" and status == "running":
+                    status = "paused"
                 self.db.update_model_download_task(
                     task_id,
                     {
@@ -838,6 +867,32 @@ rm -f {shlex.quote(remote_bundle)}
             time.sleep(1.5)
         with self._lock:
             self._threads.pop(task_id, None)
+
+    def start(self) -> None:
+        """Resume monitoring of downloads that survived a webserver restart."""
+        with self._lock:
+            if self._threads:
+                return
+        for task in self.db.list_model_download_tasks(200):
+            if task.get("status") not in {"running", "starting", "paused"}:
+                continue
+            try:
+                node = self._node(
+                    str(task["target_host"]),
+                    int(task["target_port"]),
+                    str(task["target_user"]),
+                )
+            except (RepositoryError, KeyError, ValueError):
+                continue
+            thread = threading.Thread(
+                target=self._monitor,
+                args=(str(task["id"]), node, str(task["remote_state"])),
+                name=f"model-download-recover-{task['id']}",
+                daemon=True,
+            )
+            with self._lock:
+                self._threads[str(task["id"])] = thread
+            thread.start()
 
     def start_download(self, payload: dict[str, Any], user: str = "") -> dict[str, Any]:
         source = _source_key(str(payload.get("source") or ""))
@@ -986,6 +1041,20 @@ echo $!
         value = self.db.get_settings().get("model_repository_notes")
         return value if isinstance(value, dict) else {}
 
+    def cached_scan(self) -> dict[str, Any]:
+        value = self.db.get_settings().get("model_repository_local_cache")
+        if not isinstance(value, dict):
+            return {
+                "host": "",
+                "port": 22,
+                "user": "",
+                "roots": [],
+                "models": [],
+                "storage": [],
+                "generated_at": 0,
+            }
+        return value
+
     def save_note(self, host: str, path: str, note: str) -> dict[str, Any]:
         seeded = self.settings()
         normalized = _safe_path(path, seeded["allowed_roots"])
@@ -1000,6 +1069,15 @@ echo $!
         else:
             values.pop(key, None)
         self.db.update_settings({"model_repository_notes": values})
+        cache = self.cached_scan()
+        for model in cache.get("models") or []:
+            if (
+                isinstance(model, dict)
+                and model.get("path") == normalized
+                and str(model.get("host") or "") == str(host or "head")
+            ):
+                model["note"] = text
+        self.db.update_settings({"model_repository_local_cache": cache})
         return {"key": key, "note": text}
 
     def local_detail(
@@ -1047,6 +1125,17 @@ echo $!
         values = self.notes()
         values.pop(f"{host or 'head'}:{normalized}", None)
         self.db.update_settings({"model_repository_notes": values})
+        cache = self.cached_scan()
+        cache["models"] = [
+            model
+            for model in cache.get("models") or []
+            if not (
+                isinstance(model, dict)
+                and model.get("path") == normalized
+                and str(model.get("host") or "") == str(host or "head")
+            )
+        ]
+        self.db.update_settings({"model_repository_local_cache": cache})
         return result
 
     def tasks(self, limit: int = 50) -> list[dict[str, Any]]:

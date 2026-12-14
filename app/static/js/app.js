@@ -85,6 +85,7 @@
       results: [],
       selected: null,
       localModels: null,
+      localModelsUpdatedAt: 0,
       searchSource: "huggingface",
       query: "",
       filterQuery: "",
@@ -5265,6 +5266,12 @@
             <span>${formatBytes(downloadedBytes)}${totalBytes ? ` / ${formatBytes(totalBytes)}` : ""}</span>
             <span>${percent ? `${percent.toFixed(1)}%` : "计算中"} · ETA ${activeTask.eta_seconds == null ? "—" : formatDuration(activeTask.eta_seconds)}</span>
           </div>
+          <div class="repository-card-progress-actions">
+            ${activeTask.status === "running" ? `<button class="button ghost compact" data-action="repository-task" data-id="${escapeHtml(activeTask.id)}" data-task-action="pause" title="暂停">${icon("pause")}</button>` : ""}
+            ${activeTask.status === "paused" ? `<button class="button ghost compact" data-action="repository-task" data-id="${escapeHtml(activeTask.id)}" data-task-action="resume" title="继续">${icon("play")}</button>` : ""}
+            ${["running", "starting", "paused"].includes(activeTask.status) ? `<button class="button ghost compact danger" data-action="repository-task" data-id="${escapeHtml(activeTask.id)}" data-task-action="cancel" title="取消">${icon("square")}</button>` : ""}
+            <button class="button ghost compact" data-action="repository-task-log" data-id="${escapeHtml(activeTask.id)}" title="下载日志">${icon("terminal")}</button>
+          </div>
         </div>
       `
       : "";
@@ -5314,14 +5321,6 @@
     const activeTasks = (repo.tasks || []).filter((task) =>
       ["running", "starting", "paused"].includes(task.status),
     );
-    const activeTasksHtml = activeTasks.length
-      ? `
-        <section class="repository-active-tasks">
-          <div class="repository-panel-head"><h3>下载中 <small>ACTIVE DOWNLOADS</small></h3><span>${activeTasks.length} 个任务</span></div>
-          <div class="repository-tasks">${activeTasks.map(repositoryTaskHtml).join("")}</div>
-        </section>
-      `
-      : "";
     const cardsHtml = models.length
       ? models.map((model) => repositoryCardHtml(model, activeRepos)).join("")
       : `
@@ -5364,7 +5363,6 @@
           <button class="icon-button subtle" data-action="repository-refresh" title="刷新">${icon("refresh-cw")}</button>
         </div>
       </section>
-      ${activeTasksHtml}
       <section class="repository-card-grid">${cardsHtml}</section>
     `;
     refreshIcons($("#content"));
@@ -5437,15 +5435,23 @@
         api("/api/model/repository/tasks?limit=50"),
       ]);
       repo.settings = settings.settings || {};
+      const localScan = settings.local_scan || {};
       if (!repo.scanHost) repo.scanHost = repo.settings.default_host || "";
       if (!repo.scanUser) repo.scanUser = repo.settings.default_user || "";
       repo.scanPort = Number(repo.settings.default_port || repo.scanPort || 22);
+      repo.localModels = Array.isArray(localScan.models) ? localScan.models : [];
+      repo.localModelsUpdatedAt = Number(localScan.generated_at || 0);
+      if (localScan.host && !repo.scanHost) repo.scanHost = localScan.host;
       repo.tasks = tasks.tasks || [];
     } catch (error) {
       showToast(error.message, "error");
     }
     renderRepository();
     startRepositoryTaskPolling();
+    const age = Date.now() / 1000 - Number(repo.localModelsUpdatedAt || 0);
+    if (!repo.localModelsUpdatedAt || age > 300) {
+      window.setTimeout(() => scanRepositoryModels(true), 500);
+    }
   }
 
   async function refreshRepositoryTasks() {
@@ -5573,10 +5579,13 @@
     );
   }
 
-  async function scanRepositoryModels() {
-    state.repository.scanHost = String($("#repositoryScanHost")?.value || "").trim();
-    state.repository.scanPort = Number($("#repositoryScanPort")?.value || 22);
-    state.repository.scanUser = String($("#repositoryScanUser")?.value || "").trim();
+  async function scanRepositoryModels(auto = false) {
+    const hostInput = $("#repositoryScanHost");
+    if (hostInput) {
+      state.repository.scanHost = String(hostInput.value || "").trim();
+      state.repository.scanPort = Number($("#repositoryScanPort")?.value || 22);
+      state.repository.scanUser = String($("#repositoryScanUser")?.value || "").trim();
+    }
     try {
       const result = await api("/api/model/repository/scan", {
         method: "POST",
@@ -5588,12 +5597,13 @@
       });
       state.repository.localModels = result.models || [];
       state.repository.storage = result.storage || [];
+      state.repository.localModelsUpdatedAt = Math.floor(Date.now() / 1000);
       await persistRepositoryDefaults({
         default_host: state.repository.scanHost,
         default_port: state.repository.scanPort,
         default_user: state.repository.scanUser,
       });
-      if ($(".modal")) closeModal();
+      if (!auto && $(".modal")) closeModal();
       renderRepository();
     } catch (error) {
       showToast(error.message, "error");
