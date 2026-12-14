@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app.auth import hash_password, verify_password
 from app.config import Settings, load_settings
@@ -437,6 +437,67 @@ class ModelRepositoryTests(unittest.TestCase):
                 "master",
             ],
         )
+
+    def test_download_cancel_waits_for_remote_process_and_sets_finished_at(self) -> None:
+        repo = ModelRepository.__new__(ModelRepository)
+        repo.db = Mock()
+        task = {
+            "id": "download-1",
+            "status": "running",
+            "target_host": "192.0.2.14",
+            "target_port": 22,
+            "target_user": "summer",
+            "remote_pid": 0,
+            "remote_state": "/tmp/download-1.json",
+        }
+        repo.db.get_model_download_task.return_value = task
+        repo.db.update_model_download_task.return_value = {
+            **task,
+            "status": "cancelled",
+        }
+        with (
+            patch.object(repo, "_node", return_value={}),
+            patch.object(repo, "_active_download_pid", return_value=4321),
+            patch.object(repo, "_run") as run,
+        ):
+            result = repo.task_action("download-1", "cancel")
+
+        self.assertEqual(result["status"], "cancelled")
+        script = run.call_args.args[1][2]
+        self.assertIn("kill -TERM", script)
+        self.assertIn("kill -KILL", script)
+        changes = repo.db.update_model_download_task.call_args.args[1]
+        self.assertEqual(changes["status"], "cancelled")
+        self.assertEqual(changes["speed_bps"], 0)
+        self.assertIsNone(changes["eta_seconds"])
+        self.assertIsInstance(changes["finished_at"], int)
+
+    def test_download_action_rejects_terminal_or_unresolved_tasks(self) -> None:
+        repo = ModelRepository.__new__(ModelRepository)
+        repo.db = Mock()
+        repo.db.get_model_download_task.return_value = {
+            "id": "download-1",
+            "status": "completed",
+        }
+        with self.assertRaisesRegex(RepositoryError, "当前下载状态"):
+            repo.task_action("download-1", "cancel")
+
+        repo.db.get_model_download_task.return_value = {
+            "id": "download-2",
+            "status": "starting",
+            "target_host": "192.0.2.14",
+            "target_port": 22,
+            "target_user": "summer",
+            "remote_pid": 0,
+            "remote_state": "/tmp/download-2.json",
+        }
+        with (
+            patch.object(repo, "_node", return_value={}),
+            patch.object(repo, "_active_download_pid", return_value=0),
+            self.assertRaisesRegex(RepositoryError, "尚未就绪"),
+        ):
+            repo.task_action("download-2", "cancel")
+        repo.db.update_model_download_task.assert_not_called()
 
 
 class DeploymentConfigTests(unittest.TestCase):
@@ -1234,7 +1295,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.6.9")
+        self.assertEqual(info["version"], "0.6.10")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)

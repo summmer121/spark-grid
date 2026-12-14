@@ -1238,18 +1238,85 @@ echo $!
     def tasks(self, limit: int = 50) -> list[dict[str, Any]]:
         return self.db.list_model_download_tasks(limit)
 
+    def _active_download_pid(
+        self,
+        node: dict[str, Any],
+        state_path: str,
+        stored_pid: int,
+        attempts: int = 8,
+    ) -> int:
+        for attempt in range(max(1, attempts)):
+            state = self._read_state(node, state_path)
+            if state and not state.get("_state_missing"):
+                pid = int(state.get("pid") or 0)
+                if pid > 0 and state.get("_pid_alive") is True:
+                    return pid
+            if attempt + 1 < max(1, attempts):
+                time.sleep(0.5)
+        stored_pid = max(0, int(stored_pid or 0))
+        if stored_pid <= 0:
+            return 0
+        try:
+            self._run(
+                node,
+                [
+                    "bash",
+                    "-lc",
+                    f"kill -0 {stored_pid} 2>/dev/null",
+                ],
+                timeout=5,
+            )
+        except RepositoryError:
+            return 0
+        return stored_pid
+
     def task_action(self, task_id: str, action: str) -> dict[str, Any]:
         task = self.db.get_model_download_task(task_id)
         if not task:
             raise RepositoryError("下载任务不存在")
         if action not in {"pause", "resume", "cancel"}:
             raise RepositoryError("不支持的下载任务操作")
-        pid = int(task.get("remote_pid") or 0)
+        current_status = str(task.get("status") or "")
+        allowed_statuses = {
+            "pause": {"running"},
+            "resume": {"paused"},
+            "cancel": {"running", "starting", "paused"},
+        }
+        if current_status not in allowed_statuses[action]:
+            raise RepositoryError("当前下载状态不支持该操作")
         node = self._node(
             str(task["target_host"]),
             int(task["target_port"]),
             str(task["target_user"]),
         )
+        pid = self._active_download_pid(
+            node,
+            str(task["remote_state"]),
+            int(task.get("remote_pid") or 0),
+        )
+        if pid <= 0:
+            raise RepositoryError("远端下载进程尚未就绪或已经退出")
+        if action == "cancel":
+            script = f"""
+pid={pid}
+if kill -TERM -- -$pid 2>/dev/null || kill -TERM $pid 2>/dev/null; then
+  for _ in $(seq 1 20); do
+    kill -0 $pid 2>/dev/null || exit 0
+    sleep 0.25
+  done
+  kill -KILL -- -$pid 2>/dev/null || kill -KILL $pid 2>/dev/null || true
+fi
+"""
+            self._run(node, ["bash", "-lc", script], timeout=15)
+            return self.db.update_model_download_task(
+                task_id,
+                {
+                    "status": "cancelled",
+                    "speed_bps": 0,
+                    "eta_seconds": None,
+                    "finished_at": int(time.time()),
+                },
+            )
         signal_name = {"pause": "STOP", "resume": "CONT", "cancel": "TERM"}[action]
         self._run(
             node,
