@@ -1230,7 +1230,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.6.7")
+        self.assertEqual(info["version"], "0.6.8")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)

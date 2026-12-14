@@ -5185,12 +5185,36 @@
     return "brain-circuit";
   }
 
+  function repositoryTaskMatchesModel(task, model) {
+    if (!task || !model) return false;
+    if (String(task.repo_id || "") === String(model.repo_id || "")) return true;
+    const taskPath = String(task.target_path || "").replace(/\/+$/, "");
+    const modelPath = String(model.path || "").replace(/\/+$/, "");
+    if (!taskPath || taskPath !== modelPath) return false;
+    const taskHost = String(task.target_host || "");
+    const modelHost = String(model.host || "");
+    return !taskHost || !modelHost || taskHost === modelHost;
+  }
+
+  function repositoryTaskOnlyModel(task) {
+    const repoId = String(task.repo_id || "");
+    return {
+      name: repoId.split("/").pop() || repoId || "下载任务",
+      repo_id: repoId,
+      path: String(task.target_path || ""),
+      source: String(task.source || ""),
+      source_label: "下载任务",
+      host: String(task.target_host || ""),
+      size: Number(task.total_bytes || 0),
+      local: true,
+      taskOnly: true,
+    };
+  }
+
   function repositoryModelsForCards() {
     const repo = state.repository;
-    const activeRepos = new Set(
-      (repo.tasks || [])
-        .filter((task) => ["running", "starting", "paused"].includes(task.status))
-        .map((task) => task.repo_id),
+    const activeTasks = (repo.tasks || []).filter((task) =>
+      ["running", "starting", "paused"].includes(task.status),
     );
     const remote = (repo.results || []).map((model) => ({
       ...model,
@@ -5213,10 +5237,21 @@
       seen.add(key);
       return true;
     });
+    models.push(
+      ...activeTasks
+        .filter(
+          (task) =>
+            !models.some((model) => repositoryTaskMatchesModel(task, model)),
+        )
+        .map(repositoryTaskOnlyModel),
+    );
     if (repo.visibility === "remote") models = models.filter((model) => !model.local);
     if (repo.visibility === "local") models = models.filter((model) => model.local);
     if (repo.hideDownloading) {
-      models = models.filter((model) => !activeRepos.has(model.repo_id));
+      models = models.filter(
+        (model) =>
+          !activeTasks.some((task) => repositoryTaskMatchesModel(task, model)),
+      );
     }
     const query = String(repo.filterQuery || "").trim().toLowerCase();
     if (query) {
@@ -5227,15 +5262,15 @@
           .includes(query),
       );
     }
-    return { models, activeRepos };
+    return { models };
   }
 
-  function repositoryCardHtml(model, activeRepos) {
+  function repositoryCardHtml(model) {
     const tags = (model.tags || []).slice(0, 8);
     const activeTask = (state.repository.tasks || []).find(
       (task) =>
-        task.repo_id === model.repo_id &&
-        ["running", "starting", "paused"].includes(task.status),
+        ["running", "starting", "paused"].includes(task.status) &&
+        repositoryTaskMatchesModel(task, model),
     );
     const statusLabel = activeTask
       ? repositoryTaskStatus(activeTask).label
@@ -5276,8 +5311,8 @@
       `
       : "";
     return `
-      <article class="repository-card ${activeRepos.has(model.repo_id) ? "is-downloading" : ""}">
-        <span class="repository-card-badge">${model.local ? "本地" : "公有"}</span>
+      <article class="repository-card ${activeTask ? "is-downloading" : ""}">
+        <span class="repository-card-badge">${model.taskOnly ? "下载" : model.local ? "本地" : "公有"}</span>
         <div class="repository-card-head">
           <span class="repository-card-icon">${icon(repositoryModelIcon(model))}</span>
           <div>
@@ -5317,12 +5352,12 @@
       refreshIcons($("#content"));
       return;
     }
-    const { models, activeRepos } = repositoryModelsForCards();
+    const { models } = repositoryModelsForCards();
     const activeTasks = (repo.tasks || []).filter((task) =>
       ["running", "starting", "paused"].includes(task.status),
     );
     const cardsHtml = models.length
-      ? models.map((model) => repositoryCardHtml(model, activeRepos)).join("")
+      ? models.map((model) => repositoryCardHtml(model)).join("")
       : `
         <div class="repository-grid-empty">
           ${icon("package-search")}
