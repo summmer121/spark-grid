@@ -694,6 +694,23 @@ class ModelRepository:
         endpoint = self._endpoint(source, payload.get("endpoint"))
         node = self._node(target_host, port, target_user)
         command = self._download_command(source, repo_id, target_path, revision)
+        cli_name = command[0] if command else ""
+        if not cli_name:
+            raise RepositoryError("下载 CLI 未配置")
+        try:
+            self._run(
+                node,
+                [
+                    "bash",
+                    "-lc",
+                    f"command -v {shlex.quote(cli_name)} >/dev/null 2>&1",
+                ],
+                timeout=15,
+            )
+        except RepositoryError as exc:
+            raise RepositoryError(
+                f"目标节点缺少 {cli_name} 官方 CLI，请先在 {target_host} 安装后再下载"
+            ) from exc
         task_id = uuid.uuid4().hex[:12]
         state_path = f"/tmp/spark-grid-model-downloads/{task_id}.json"
         log_path = f"/tmp/spark-grid-model-downloads/{task_id}.log"

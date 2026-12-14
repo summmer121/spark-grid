@@ -91,6 +91,7 @@
       visibility: "all",
       hideDownloading: false,
       noteTarget: null,
+      settingsSaveTimer: null,
       scanHost: "",
       scanPort: 22,
       scanUser: "",
@@ -5357,7 +5358,7 @@
             <option value="local" ${repo.visibility === "local" ? "selected" : ""}>本地模型</option>
           </select>
           <div class="repository-filter-search">
-            <input class="text-input" id="repositoryFilterQuery" value="${escapeHtml(repo.filterQuery || "")}" placeholder="按名称或标签筛选">
+            <input class="text-input" id="repositoryFilterQuery" value="${escapeHtml(repo.filterQuery || "")}" placeholder="按名称、标签或权重路径筛选">
             <button class="icon-button subtle" data-action="repository-filter-search" title="筛选">${icon("search")}</button>
           </div>
           <button class="icon-button subtle" data-action="repository-refresh" title="刷新">${icon("refresh-cw")}</button>
@@ -5388,9 +5389,10 @@
   function openRepositorySettingsModal() {
     const settings = state.repository.settings || {};
     openModal(`
-      <div class="modal wide">
+      <div class="modal wide repository-settings-modal">
         <div class="modal-head"><h3>源与下载目录</h3><button class="icon-button subtle" data-action="close-modal">${icon("x")}</button></div>
         <div class="modal-body">
+          <div class="repository-hint">修改后会自动保存，不需要额外点击保存。</div>
           <div class="form-grid">
             <label class="field"><span>HuggingFace 镜像</span><input class="text-input" id="repositoryHfEndpoint" value="${escapeHtml(settings.hf_endpoint || "")}"></label>
             <label class="field"><span>ModelScope 地址</span><input class="text-input" id="repositoryMsEndpoint" value="${escapeHtml(settings.modelscope_endpoint || "")}"></label>
@@ -5521,7 +5523,7 @@
     return parts.length ? `/${parts.join("/")}` : "/models";
   }
 
-  async function saveRepositorySettings() {
+  function repositorySettingsFormValues() {
     const roots = String($("#repositoryAllowedRoots")?.value || "")
       .split(/\s+/)
       .map((value) => value.trim())
@@ -5530,29 +5532,45 @@
       .split(/\s+/)
       .map((value) => value.trim())
       .filter(Boolean);
+    return {
+      hf_endpoint: $("#repositoryHfEndpoint")?.value || "",
+      modelscope_endpoint: $("#repositoryMsEndpoint")?.value || "",
+      hf_cli: $("#repositoryHfCli")?.value || "",
+      modelscope_cli: $("#repositoryMsCli")?.value || "",
+      default_host: $("#repositoryDefaultHost")?.value || "",
+      default_port: Number($("#repositoryDefaultPort")?.value || 22),
+      default_user: $("#repositoryDefaultUser")?.value || "",
+      default_path: $("#repositoryDefaultPath")?.value || "",
+      allowed_roots: roots,
+      scan_roots: scanRoots,
+    };
+  }
+
+  async function saveRepositorySettings(closeAfter = true) {
     try {
       const result = await api("/api/model/repository/settings", {
         method: "PATCH",
-        body: {
-          hf_endpoint: $("#repositoryHfEndpoint")?.value || "",
-          modelscope_endpoint: $("#repositoryMsEndpoint")?.value || "",
-          hf_cli: $("#repositoryHfCli")?.value || "",
-          modelscope_cli: $("#repositoryMsCli")?.value || "",
-          default_host: $("#repositoryDefaultHost")?.value || "",
-          default_port: Number($("#repositoryDefaultPort")?.value || 22),
-          default_user: $("#repositoryDefaultUser")?.value || "",
-          default_path: $("#repositoryDefaultPath")?.value || "",
-          allowed_roots: roots,
-          scan_roots: scanRoots,
-        },
+        body: repositorySettingsFormValues(),
       });
       state.repository.settings = result.settings || {};
-      if ($(".modal")) closeModal();
-      showToast("模型仓库设置已保存");
-      renderRepository();
+      if (closeAfter) {
+        if ($(".modal")) closeModal();
+        showToast("模型仓库设置已保存");
+        renderRepository();
+      } else if (state.view === "repo") {
+        renderRepository();
+      }
     } catch (error) {
       showToast(error.message, "error");
     }
+  }
+
+  function scheduleRepositorySettingsSave() {
+    window.clearTimeout(state.repository.settingsSaveTimer);
+    state.repository.settingsSaveTimer = window.setTimeout(
+      () => saveRepositorySettings(false),
+      450,
+    );
   }
 
   async function scanRepositoryModels() {
@@ -6975,7 +6993,9 @@
 
     document.addEventListener("change", async (event) => {
       const target = event.target;
-      if (target.id === "aigcReferenceInput") {
+      if (target.closest(".repository-settings-modal")) {
+        scheduleRepositorySettingsSave();
+      } else if (target.id === "aigcReferenceInput") {
         await addAigcReferenceFiles(target.files);
         target.value = "";
       } else if (target.closest("#aigcForm")) {
@@ -7033,7 +7053,9 @@
     });
 
     document.addEventListener("input", (event) => {
-      if (event.target.id === "nodeSearch") {
+      if (event.target.closest(".repository-settings-modal")) {
+        scheduleRepositorySettingsSave();
+      } else if (event.target.id === "nodeSearch") {
         state.filters.search = event.target.value;
         const position = event.target.selectionStart;
         renderNodes();
