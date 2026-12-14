@@ -36,6 +36,7 @@ from .model_chat import ChatError, ModelChat
 from .model_aigc import AigcError, ModelAIGC
 from .model_control import ModelControl, ModelControlError
 from .model_monitor import ModelMonitor
+from .model_repository import ModelRepository, RepositoryError
 from .runtime_config import RuntimeConfig
 from .ssh_runner import SSHError, probe_via_ssh
 from .update import UpdateError, UpdateManager
@@ -221,6 +222,7 @@ class SparkGridApp:
         self.discovery = DiscoveryService(self.db, self.config)
         self.model_monitor = ModelMonitor(self.db, self.config)
         self.model_control = ModelControl(self.db, self.config)
+        self.model_repository = ModelRepository(self.db, self.config, self.model_control)
         self.model_chat = ModelChat(self.db, self.config, self.model_control)
         self.model_aigc = ModelAIGC()
         self.updates = UpdateManager(settings)
@@ -578,6 +580,34 @@ class SparkGridHandler(BaseHTTPRequestHandler):
                     self._json(self.app.model_monitor.overview())
                 elif parsed.path == "/api/model/services":
                     self._json(self.app.model_control.list_services())
+                elif parsed.path == "/api/model/repository/settings":
+                    self._json(
+                        {
+                            "settings": self.app.model_repository.settings(),
+                            "sources": [
+                                {"key": "huggingface", "label": "HuggingFace"},
+                                {"key": "modelscope", "label": "ModelScope"},
+                            ],
+                        }
+                    )
+                elif parsed.path == "/api/model/repository/tasks":
+                    query = urllib.parse.parse_qs(parsed.query)
+                    limit = _safe_int(
+                        (query.get("limit") or ["50"])[0], 50, 1, 200
+                    )
+                    self._json(
+                        {"tasks": self.app.model_repository.tasks(limit)}
+                    )
+                elif parsed.path == "/api/model/repository/log":
+                    query = urllib.parse.parse_qs(parsed.query)
+                    task_id = str((query.get("id") or [""])[0])
+                    lines = _safe_int((query.get("lines") or ["120"])[0], 120, 20, 500)
+                    self._json(
+                        {
+                            "id": task_id,
+                            "log": self.app.model_repository.task_log(task_id, lines),
+                        }
+                    )
                 elif parsed.path == "/api/model/chat/info":
                     api_key = str(self.headers.get("X-Model-API-Key") or "").strip()
                     self._json(self.app.model_chat.info(api_key=api_key or None))
@@ -742,6 +772,24 @@ class SparkGridHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/model/services/action":
                 self._model_service_action(user)
+                return
+            if path == "/api/model/repository/settings":
+                self._model_repository_settings(user)
+                return
+            if path == "/api/model/repository/search":
+                self._model_repository_search()
+                return
+            if path == "/api/model/repository/info":
+                self._model_repository_info()
+                return
+            if path == "/api/model/repository/scan":
+                self._model_repository_scan(user)
+                return
+            if path == "/api/model/repository/tasks":
+                self._model_repository_start(user)
+                return
+            if re.fullmatch(r"/api/model/repository/tasks/[^/]+/action", path):
+                self._model_repository_action(user, path)
                 return
             if path == "/api/model/chat":
                 self._model_chat()
@@ -912,6 +960,9 @@ class SparkGridHandler(BaseHTTPRequestHandler):
             if not self._check_csrf(session):
                 return
             path = urllib.parse.urlparse(self.path).path
+            if path == "/api/model/repository/settings":
+                self._model_repository_settings(user)
+                return
             if path == "/api/alert-rules":
                 payload = self._read_json()
                 rules = payload.get("rules")
@@ -1264,6 +1315,113 @@ class SparkGridHandler(BaseHTTPRequestHandler):
             self._error(409 if "进行中" in message else 400, message)
             return
         self._json(result)
+
+    def _model_repository_settings(self, user: dict[str, Any]) -> None:
+        payload = self._read_json(max_bytes=64_000)
+        try:
+            settings = self.app.model_repository.update_settings(payload)
+        except (RepositoryError, ValueError) as exc:
+            self._error(400, str(exc))
+            return
+        self.app.db.add_audit(
+            user,
+            "model.repository.settings",
+            "model-repository",
+            "updated",
+            self.client_address[0],
+        )
+        self._json({"settings": settings})
+
+    def _model_repository_search(self) -> None:
+        payload = self._read_json(max_bytes=32_000)
+        try:
+            result = self.app.model_repository.search(
+                str(payload.get("source") or ""),
+                str(payload.get("query") or ""),
+                payload.get("endpoint"),
+            )
+        except RepositoryError as exc:
+            self._error(502, str(exc))
+            return
+        self._json(result)
+
+    def _model_repository_info(self) -> None:
+        payload = self._read_json(max_bytes=32_000)
+        try:
+            result = self.app.model_repository.info(
+                str(payload.get("source") or ""),
+                str(payload.get("repo_id") or payload.get("query") or ""),
+                payload.get("endpoint"),
+            )
+        except RepositoryError as exc:
+            self._error(502, str(exc))
+            return
+        self._json(result)
+
+    def _model_repository_scan(self, user: dict[str, Any]) -> None:
+        payload = self._read_json(max_bytes=64_000)
+        try:
+            result = self.app.model_repository.scan(
+                str(payload.get("target_host") or ""),
+                int(payload.get("target_port") or 22),
+                str(payload.get("target_user") or ""),
+                payload.get("roots"),
+            )
+        except (RepositoryError, ValueError, ModelControlError) as exc:
+            self._error(502, str(exc))
+            return
+        self.app.db.add_audit(
+            user,
+            "model.repository.scan",
+            str(payload.get("target_host") or "head"),
+            f"models={len(result.get('models') or [])}",
+            self.client_address[0],
+        )
+        self._json(result)
+
+    def _model_repository_start(self, user: dict[str, Any]) -> None:
+        payload = self._read_json(max_bytes=64_000)
+        try:
+            task = self.app.model_repository.start_download(
+                payload, user.get("username") or ""
+            )
+        except (RepositoryError, ValueError, ModelControlError) as exc:
+            self._error(400, str(exc))
+            return
+        self.app.db.add_audit(
+            user,
+            "model.repository.download",
+            f"{task.get('source')}/{task.get('repo_id')}",
+            f"{task.get('target_host')}:{task.get('target_path')}",
+            self.client_address[0],
+        )
+        self._json({"task": task}, status=202)
+
+    def _model_repository_action(self, user: dict[str, Any], path: str) -> None:
+        match = re.fullmatch(
+            r"/api/model/repository/tasks/([^/]+)/action",
+            path,
+        )
+        if not match:
+            self._error(400, "下载任务地址无效")
+            return
+        payload = self._read_json(max_bytes=16_000)
+        try:
+            task = self.app.model_repository.task_action(
+                urllib.parse.unquote(match.group(1)),
+                str(payload.get("action") or "").strip().lower(),
+            )
+        except RepositoryError as exc:
+            self._error(400, str(exc))
+            return
+        self.app.db.add_audit(
+            user,
+            "model.repository.task",
+            task.get("id") or "",
+            str(payload.get("action") or ""),
+            self.client_address[0],
+        )
+        self._json({"task": task})
 
     def _create_node(self, user: dict[str, Any]) -> None:
         config = self.app.config.current()

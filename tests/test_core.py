@@ -36,6 +36,12 @@ from app.model_monitor import (
     _prometheus_samples,
     _sum_metric,
 )
+from app.model_repository import (
+    ModelRepository,
+    RepositoryError,
+    parse_reference,
+    _safe_path,
+)
 from app.runtime_config import RuntimeConfig
 from app.ssh_runner import (
     REMOTE_INFO_SCRIPT,
@@ -296,6 +302,46 @@ class DatabaseTests(unittest.TestCase):
                 "",
             )
 
+    def test_model_download_task_history(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(Path(directory) / "test.db")
+            now = int(time.time())
+            db.create_model_download_task(
+                {
+                    "id": "download1",
+                    "source": "huggingface",
+                    "repo_id": "org/model",
+                    "revision": "main",
+                    "endpoint": "https://huggingface.co",
+                    "target_host": "192.0.2.10",
+                    "target_port": 22,
+                    "target_user": "spark",
+                    "target_path": "/models/org-model",
+                    "status": "running",
+                    "total_bytes": 1000,
+                    "downloaded_bytes": 100,
+                    "speed_bps": 10.0,
+                    "eta_seconds": 90,
+                    "files_done": 0,
+                    "files_total": 0,
+                    "remote_pid": 123,
+                    "remote_state": "/tmp/state.json",
+                    "remote_log": "/tmp/task.log",
+                    "error": "",
+                    "created_by": "admin",
+                    "created_at": now,
+                    "started_at": now,
+                    "updated_at": now,
+                    "finished_at": None,
+                }
+            )
+            updated = db.update_model_download_task(
+                "download1", {"downloaded_bytes": 500, "speed_bps": 20.0}
+            )
+            self.assertEqual(updated["downloaded_bytes"], 500)
+            self.assertEqual(updated["speed_bps"], 20.0)
+            self.assertEqual(db.list_model_download_tasks()[0]["id"], "download1")
+
 
 class BulkParserTests(unittest.TestCase):
     def test_explicit_rows_and_range(self) -> None:
@@ -316,6 +362,79 @@ class BulkParserTests(unittest.TestCase):
         self.assertEqual(rows[0]["group_name"], "G1")
         self.assertEqual(rows[0]["tags"], ["spark", "prod"])
         self.assertEqual(rows[-1]["host"], "192.0.2.15")
+
+
+class ModelRepositoryTests(unittest.TestCase):
+    def test_parse_huggingface_and_modelscope_references(self) -> None:
+        self.assertEqual(
+            parse_reference(
+                "huggingface",
+                "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo",
+            ),
+            "Qwen/Qwen-Image-2.1-Turbo",
+        )
+        self.assertEqual(
+            parse_reference(
+                "modelscope",
+                "https://www.modelscope.cn/models/Qwen/Qwen-Image-2.1-Turbo",
+            ),
+            "Qwen/Qwen-Image-2.1-Turbo",
+        )
+        with self.assertRaises(RepositoryError):
+            parse_reference("huggingface", "not-a-repo")
+
+    def test_file_tags_and_allowed_paths(self) -> None:
+        self.assertEqual(
+            ModelRepository._file_tags(
+                [
+                    {"name": "model.fp8.safetensors"},
+                    {"name": "config.json"},
+                    {"name": "weights.awq.gguf"},
+                ]
+            ),
+            ["awq", "fp8", "gguf", "safetensors"],
+        )
+        self.assertEqual(
+            _safe_path("/models/demo", ["/models", "/data/models"]),
+            "/models/demo",
+        )
+        with self.assertRaises(RepositoryError):
+            _safe_path("/etc/demo", ["/models"])
+
+    def test_official_cli_commands(self) -> None:
+        repo = ModelRepository.__new__(ModelRepository)
+        repo.settings = lambda: {
+            "hf_cli": "hf",
+            "modelscope_cli": "modelscope",
+        }
+        self.assertEqual(
+            repo._download_command(
+                "huggingface", "org/model", "/models/model", "main"
+            ),
+            [
+                "hf",
+                "download",
+                "org/model",
+                "--local-dir",
+                "/models/model",
+                "--revision",
+                "main",
+            ],
+        )
+        self.assertEqual(
+            repo._download_command(
+                "modelscope", "org/model", "/models/model", "master"
+            ),
+            [
+                "modelscope",
+                "download",
+                "org/model",
+                "--local-dir",
+                "/models/model",
+                "--revision",
+                "master",
+            ],
+        )
 
 
 class DeploymentConfigTests(unittest.TestCase):
@@ -1111,7 +1230,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.5.5")
+        self.assertEqual(info["version"], "0.6.0")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)
@@ -1591,6 +1710,30 @@ class HttpIntegrationTests(unittest.TestCase):
         self.assertGreaterEqual(payload["settings"]["history_retention_hours"], 168)
         stored = self.application.db.get_settings()
         self.assertGreaterEqual(stored["history_retention_hours"], 168)
+
+    def test_model_repository_settings_and_empty_tasks(self) -> None:
+        self.login()
+        status, payload = self.request("/api/model/repository/settings")
+        self.assertEqual(status, 200)
+        self.assertIn("huggingface", [item["key"] for item in payload["sources"]])
+        self.assertIn("allowed_roots", payload["settings"])
+
+        status, updated = self.request(
+            "/api/model/repository/settings",
+            "PATCH",
+            {
+                "hf_endpoint": "https://hf-mirror.com",
+                "allowed_roots": ["/models"],
+                "scan_roots": ["/models"],
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(updated["settings"]["hf_endpoint"], "https://hf-mirror.com")
+        self.assertEqual(updated["settings"]["allowed_roots"], ["/models"])
+
+        status, tasks = self.request("/api/model/repository/tasks")
+        self.assertEqual(status, 200)
+        self.assertEqual(tasks["tasks"], [])
 
 
 class ModelAIGCValidationTests(unittest.TestCase):

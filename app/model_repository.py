@@ -1,0 +1,710 @@
+"""Model repository: source discovery, remote scans and CLI download tasks."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import posixpath
+import re
+import shlex
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import PurePosixPath
+from typing import Any
+
+from .command_line import parse_command
+from .model_control import ModelControlError
+from .ssh_runner import SSHError, run_remote_command
+
+
+SETTINGS_KEY = "model_repository"
+SOURCES = ("huggingface", "modelscope")
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "hf_endpoint": "https://huggingface.co",
+    "modelscope_endpoint": "https://www.modelscope.cn",
+    "hf_cli": "hf",
+    "modelscope_cli": "modelscope",
+    "default_path": "/models",
+    "allowed_roots": ["/models", "/home/spark/models", "/home/summer/models"],
+    "scan_roots": ["/models", "/home/spark/models", "/home/summer/models"],
+    "max_parallel_tasks": 1,
+}
+ALLOWED_SETTINGS = set(DEFAULT_SETTINGS)
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+HOST_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+
+
+class RepositoryError(RuntimeError):
+    """A model repository operation failed."""
+
+
+REMOTE_SCAN_SCRIPT = r"""
+import base64
+import json
+import os
+import shutil
+import sys
+
+payload = json.loads(base64.b64decode(sys.argv[1]))
+roots = payload.get("roots", [])
+result = {"roots": roots, "models": [], "storage": []}
+markers = (
+    "config.json",
+    "model_index.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
+for root in roots:
+    if not root or not os.path.isdir(root):
+        continue
+    try:
+        usage = shutil.disk_usage(root)
+        result["storage"].append({
+            "root": root,
+            "total": usage.total,
+            "used": usage.used,
+            "free": usage.free,
+        })
+    except OSError:
+        pass
+    for current, dirs, files in os.walk(root):
+        rel = os.path.relpath(current, root)
+        if rel == ".":
+            depth = 0
+        else:
+            depth = rel.count(os.sep) + 1
+        if depth >= 4:
+            dirs[:] = []
+        dirs[:] = [
+            name for name in dirs
+            if name not in {".git", ".cache", ".cache_hub", "blobs"}
+        ]
+        names = set(files)
+        lower_names = {name.lower() for name in files}
+        has_model = (
+            any(marker in names for marker in markers)
+            or any(name.endswith((".safetensors", ".gguf", ".bin")) for name in lower_names)
+        )
+        if not has_model:
+            continue
+        size = 0
+        file_count = 0
+        for item_root, _, item_files in os.walk(current):
+            for name in item_files:
+                try:
+                    size += os.path.getsize(os.path.join(item_root, name))
+                    file_count += 1
+                except OSError:
+                    pass
+        tags = []
+        for name in lower_names:
+            if name.endswith(".safetensors"):
+                tags.append("safetensors")
+            if name.endswith(".gguf"):
+                tags.append("gguf")
+            if "awq" in name:
+                tags.append("awq")
+            if "gptq" in name:
+                tags.append("gptq")
+            if "fp8" in name:
+                tags.append("fp8")
+            if "nvfp4" in name:
+                tags.append("nvfp4")
+            if "exl3" in name:
+                tags.append("exl3")
+        result["models"].append({
+            "name": os.path.basename(current),
+            "path": current,
+            "size": size,
+            "file_count": file_count,
+            "files": sorted(lower_names)[:80],
+            "tags": sorted(set(tags)),
+        })
+        dirs[:] = []
+print(json.dumps(result, ensure_ascii=False))
+"""
+
+
+REMOTE_DOWNLOAD_SCRIPT = r"""
+import base64
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+payload = json.loads(base64.b64decode(sys.argv[1]))
+target = payload["target"]
+state_path = payload["state"]
+log_path = payload["log"]
+total = int(payload.get("total_bytes") or 0)
+source = payload.get("source", "")
+endpoint = payload.get("endpoint", "")
+os.makedirs(os.path.dirname(state_path), exist_ok=True)
+os.makedirs(target, exist_ok=True)
+
+def size_of(path):
+    total_size = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            try:
+                total_size += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total_size
+
+def write_state(status, **extra):
+    data = {
+        "status": status,
+        "source": source,
+        "target": target,
+        "total_bytes": total,
+        "downloaded_bytes": extra.pop("downloaded_bytes", size_of(target)),
+        "speed_bps": extra.pop("speed_bps", 0),
+        "eta_seconds": extra.pop("eta_seconds", None),
+        "files_done": extra.pop("files_done", 0),
+        "files_total": extra.pop("files_total", 0),
+    }
+    data.update(extra)
+    temporary = state_path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False)
+    os.replace(temporary, state_path)
+
+env = os.environ.copy()
+env["PATH"] = os.path.expanduser("~/.local/bin") + ":" + env.get("PATH", "")
+if source == "huggingface" and endpoint:
+    env["HF_ENDPOINT"] = endpoint
+if source == "modelscope" and endpoint:
+    env["MODELSCOPE_DOMAIN"] = endpoint
+    env["MODELSCOPE_ENDPOINT"] = endpoint
+
+command = payload["command"]
+try:
+    with open(log_path, "ab", buffering=0) as log_handle:
+        process = subprocess.Popen(
+            command,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+        last_size = size_of(target)
+        last_time = time.time()
+        write_state("running", pid=process.pid)
+        while process.poll() is None:
+            time.sleep(1)
+            current_size = size_of(target)
+            now = time.time()
+            elapsed = max(0.1, now - last_time)
+            speed = max(0, current_size - last_size) / elapsed
+            eta = int((total - current_size) / speed) if total > current_size and speed > 0 else None
+            write_state(
+                "running",
+                pid=process.pid,
+                downloaded_bytes=current_size,
+                speed_bps=round(speed, 1),
+                eta_seconds=eta,
+            )
+            last_size = current_size
+            last_time = now
+        code = process.poll()
+        final_status = "completed" if code == 0 else "failed"
+        write_state(
+            final_status,
+            pid=process.pid,
+            downloaded_bytes=size_of(target),
+            speed_bps=0,
+            exit_code=code,
+        )
+except Exception as exc:
+    write_state("failed", error=str(exc)[:500])
+"""
+
+
+def _source_key(value: str) -> str:
+    normalized = str(value or "").strip().lower()
+    if normalized in {"hf", "huggingface", "hugging-face"}:
+        return "huggingface"
+    if normalized in {"ms", "modelscope", "model-scope"}:
+        return "modelscope"
+    raise RepositoryError("不支持的下载源")
+
+
+def parse_reference(source: str, value: str) -> str:
+    source_key = _source_key(source)
+    text = str(value or "").strip()
+    if not text:
+        raise RepositoryError("模型 ID 不能为空")
+    if "://" in text:
+        parsed = urllib.parse.urlparse(text)
+        path = parsed.path.strip("/")
+        if source_key == "huggingface" and path.startswith("models/"):
+            path = path[len("models/"):]
+        if source_key == "modelscope" and path.startswith("models/"):
+            path = path[len("models/"):]
+        text = path
+    text = text.strip("/")
+    if text.endswith(".git"):
+        text = text[:-4]
+    if not REPO_RE.fullmatch(text):
+        raise RepositoryError("模型 ID 应为 organization/model")
+    return text
+
+
+def _safe_url(value: str) -> str:
+    text = str(value or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise RepositoryError("下载源地址必须是 http(s) URL")
+    return text
+
+
+def _safe_host(value: str) -> str:
+    text = str(value or "").strip()
+    if not text or not HOST_RE.fullmatch(text):
+        raise RepositoryError("节点 IP 或主机名无效")
+    return text
+
+
+def _safe_path(value: str, allowed_roots: list[str]) -> str:
+    text = str(value or "").strip()
+    if not text.startswith("/"):
+        raise RepositoryError("保存路径必须是绝对路径")
+    normalized = posixpath.normpath(text)
+    roots = [posixpath.normpath(root) for root in allowed_roots if root]
+    if not any(normalized == root or normalized.startswith(root + "/") for root in roots):
+        raise RepositoryError("保存路径不在允许的模型目录内")
+    if normalized == "/":
+        raise RepositoryError("不能使用根目录作为模型路径")
+    return normalized
+
+
+class ModelRepository:
+    def __init__(self, db: Any, config: Any, control: Any):
+        self.db = db
+        self.config = config
+        self.control = control
+        self._lock = threading.Lock()
+        self._threads: dict[str, threading.Thread] = {}
+
+    def settings(self) -> dict[str, Any]:
+        stored = self.db.get_settings().get(SETTINGS_KEY)
+        if not isinstance(stored, dict):
+            stored = {}
+        result = {**DEFAULT_SETTINGS, **stored}
+        for key in ("allowed_roots", "scan_roots"):
+            values = result.get(key)
+            if not isinstance(values, list):
+                values = DEFAULT_SETTINGS[key]
+            result[key] = [
+                posixpath.normpath(str(value))
+                for value in values
+                if str(value).strip().startswith("/")
+            ]
+        for key in ("hf_endpoint", "modelscope_endpoint"):
+            try:
+                result[key] = _safe_url(result.get(key, DEFAULT_SETTINGS[key]))
+            except RepositoryError:
+                result[key] = DEFAULT_SETTINGS[key]
+        for key in ("hf_cli", "modelscope_cli", "default_path"):
+            result[key] = str(result.get(key) or DEFAULT_SETTINGS[key]).strip()
+        return result
+
+    def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise RepositoryError("设置格式无效")
+        current = self.settings()
+        values = {key: payload[key] for key in ALLOWED_SETTINGS if key in payload}
+        for key in ("hf_endpoint", "modelscope_endpoint"):
+            if key in values:
+                values[key] = _safe_url(values[key])
+        for key in ("allowed_roots", "scan_roots"):
+            if key in values:
+                values[key] = [
+                    posixpath.normpath(str(value))
+                    for value in values[key]
+                    if str(value).strip().startswith("/")
+                ]
+                if not values[key]:
+                    raise RepositoryError("至少需要一个绝对模型目录")
+        if "max_parallel_tasks" in values:
+            values["max_parallel_tasks"] = max(
+                1, min(4, int(values["max_parallel_tasks"]))
+            )
+        current.update(values)
+        self.db.update_settings({SETTINGS_KEY: current})
+        return self.settings()
+
+    def _node(self, host: str, port: int, user: str) -> dict[str, Any]:
+        host = _safe_host(host)
+        settings = self.config.current()
+        nodes = self.db.list_nodes()
+        matched = next((node for node in nodes if node["host"] == host), None)
+        if matched:
+            node = dict(matched)
+            credentials = self.db.get_node_credentials(int(node["id"]))
+            if credentials:
+                node.update(credentials)
+        else:
+            node = {
+                "host": host,
+                "ssh_port": port or settings.ssh_port,
+                "ssh_user": user or settings.ssh_user,
+                "ssh_key_path": settings.ssh_key_path,
+            }
+        if port:
+            node["ssh_port"] = port
+        if user:
+            node["ssh_user"] = user
+        return node
+
+    def _run(self, node: dict[str, Any], args: list[str], timeout: float = 30) -> str:
+        try:
+            return run_remote_command(node, self.config.current(), args, timeout=timeout)
+        except SSHError as exc:
+            raise RepositoryError(str(exc)) from exc
+
+    def _json_http(self, url: str) -> Any:
+        request = urllib.request.Request(url, headers={"Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                payload = json.loads(response.read().decode("utf-8", "replace"))
+                return payload
+        except urllib.error.HTTPError as exc:
+            raise RepositoryError(f"模型源返回 HTTP {exc.code}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise RepositoryError(f"无法访问模型源: {exc}") from exc
+
+    def _endpoint(self, source: str, value: str | None = None) -> str:
+        settings = self.settings()
+        key = "hf_endpoint" if source == "huggingface" else "modelscope_endpoint"
+        return _safe_url(value or settings[key])
+
+    def _normalize_hf(self, payload: dict[str, Any], repo_id: str) -> dict[str, Any]:
+        files = payload.get("siblings") if isinstance(payload.get("siblings"), list) else []
+        size = 0
+        for item in files:
+            if isinstance(item, dict) and isinstance(item.get("size"), (int, float)):
+                size += int(item["size"])
+        tags = [str(item) for item in payload.get("tags") or [] if str(item)]
+        name = str(payload.get("id") or repo_id)
+        return {
+            "source": "huggingface",
+            "repo_id": str(payload.get("id") or repo_id),
+            "name": name,
+            "author": str(payload.get("author") or name.split("/", 1)[0]),
+            "description": str(payload.get("cardData", {}).get("model_name") or ""),
+            "license": str(payload.get("cardData", {}).get("license") or ""),
+            "tags": sorted(set(tags + self._file_tags(files))),
+            "pipeline_tag": str(payload.get("pipeline_tag") or ""),
+            "downloads": int(payload.get("downloads") or 0),
+            "likes": int(payload.get("likes") or 0),
+            "last_updated": payload.get("lastModified") or "",
+            "revision": str(payload.get("sha") or "main"),
+            "size": size,
+            "files": files[:200],
+            "url": f"https://huggingface.co/{payload.get('id') or repo_id}",
+        }
+
+    def _normalize_ms(self, payload: dict[str, Any], repo_id: str) -> dict[str, Any]:
+        data = payload.get("Data") or payload
+        infos = data.get("ModelInfos") or {}
+        safetensor = infos.get("safetensor") or {}
+        files = safetensor.get("files") or []
+        tags = [str(item) for item in data.get("Tags") or [] if str(item)]
+        tasks = [str(item.get("Name")) for item in data.get("Tasks") or [] if item.get("Name")]
+        return {
+            "source": "modelscope",
+            "repo_id": repo_id,
+            "name": str(data.get("Name") or repo_id),
+            "author": str((data.get("Organization") or {}).get("Name") or repo_id.split("/", 1)[0]),
+            "description": "",
+            "license": str(data.get("License") or ""),
+            "tags": sorted(set(tags + tasks + self._file_tags(files))),
+            "pipeline_tag": tasks[0] if tasks else "",
+            "downloads": int(data.get("Downloads") or 0),
+            "likes": int(data.get("Stars") or 0),
+            "last_updated": data.get("LastUpdatedTime") or "",
+            "revision": str(data.get("Revision") or "master"),
+            "size": int(data.get("StorageSize") or safetensor.get("model_size") or 0),
+            "files": files[:200],
+            "url": f"https://www.modelscope.cn/models/{repo_id}",
+        }
+
+    @staticmethod
+    def _file_tags(files: list[Any]) -> list[str]:
+        tags: set[str] = set()
+        for item in files:
+            name = str(item.get("name") if isinstance(item, dict) else item).lower()
+            for suffix, tag in (
+                (".safetensors", "safetensors"),
+                (".gguf", "gguf"),
+                (".bin", "pytorch"),
+            ):
+                if name.endswith(suffix):
+                    tags.add(tag)
+            for marker, tag in (
+                ("awq", "awq"),
+                ("gptq", "gptq"),
+                ("fp8", "fp8"),
+                ("nvfp4", "nvfp4"),
+                ("exl3", "exl3"),
+                ("moe", "moe"),
+                ("vision", "vision"),
+                ("image", "image"),
+                ("audio", "audio"),
+            ):
+                if marker in name:
+                    tags.add(tag)
+        return sorted(tags)
+
+    def info(self, source: str, reference: str, endpoint: str | None = None) -> dict[str, Any]:
+        source_key = _source_key(source)
+        repo_id = parse_reference(source_key, reference)
+        base = self._endpoint(source_key, endpoint)
+        if source_key == "huggingface":
+            payload = self._json_http(f"{base}/api/models/{urllib.parse.quote(repo_id, safe='/')}")
+            if not isinstance(payload, dict):
+                raise RepositoryError("模型源返回格式无效")
+            return self._normalize_hf(payload, repo_id)
+        payload = self._json_http(f"{base}/api/v1/models/{urllib.parse.quote(repo_id, safe='/')}")
+        if not isinstance(payload, dict):
+            raise RepositoryError("模型源返回格式无效")
+        return self._normalize_ms(payload, repo_id)
+
+    def search(self, source: str, query: str, endpoint: str | None = None) -> dict[str, Any]:
+        source_key = _source_key(source)
+        text = str(query or "").strip()
+        if "/" in text or "://" in text:
+            return {"source": source_key, "items": [self.info(source_key, text, endpoint)]}
+        if source_key == "huggingface":
+            base = self._endpoint(source_key, endpoint)
+            payload = self._json_http(
+                f"{base}/api/models?search={urllib.parse.quote(text)}&limit=20"
+            )
+            items = payload if isinstance(payload, list) else []
+            return {
+                "source": source_key,
+                "items": [self._normalize_hf(item, str(item.get("id") or "")) for item in items if isinstance(item, dict)],
+            }
+        return {"source": source_key, "items": []}
+
+    def scan(
+        self,
+        host: str,
+        port: int = 22,
+        user: str = "",
+        roots: list[str] | None = None,
+    ) -> dict[str, Any]:
+        settings = self.settings()
+        roots = roots or settings["scan_roots"]
+        roots = [_safe_path(root, settings["allowed_roots"]) for root in roots]
+        node = self._node(host or self.control._head()["host"], port, user)
+        payload = base64.b64encode(json.dumps({"roots": roots}).encode()).decode()
+        script = base64.b64encode(REMOTE_SCAN_SCRIPT.encode()).decode()
+        python = shlex.split(str(self.config.current().ssh_remote_python or "python3"))
+        command = f"echo {shlex.quote(script)} | base64 -d | {shlex.join(python)} - {shlex.quote(payload)}"
+        output = self._run(node, ["bash", "-lc", command], timeout=90)
+        try:
+            result = json.loads(output.strip().splitlines()[-1])
+        except (ValueError, IndexError) as exc:
+            raise RepositoryError("节点扫描返回格式无效") from exc
+        if not isinstance(result, dict):
+            raise RepositoryError("节点扫描返回格式无效")
+        return result
+
+    def _download_command(self, source: str, repo_id: str, target: str, revision: str) -> list[str]:
+        settings = self.settings()
+        if source == "huggingface":
+            command = parse_command(settings["hf_cli"], label="HuggingFace CLI", max_length=500)
+            result = [*command, "download", repo_id, "--local-dir", target]
+        else:
+            command = parse_command(settings["modelscope_cli"], label="ModelScope CLI", max_length=500)
+            result = [*command, "download", repo_id, "--local-dir", target]
+        if revision:
+            result.extend(["--revision", revision])
+        return result
+
+    def _read_state(self, node: dict[str, Any], state_path: str) -> dict[str, Any] | None:
+        try:
+            output = self._run(
+                node,
+                ["bash", "-lc", f"cat {shlex.quote(state_path)} 2>/dev/null || true"],
+                timeout=10,
+            )
+        except RepositoryError:
+            return None
+        try:
+            return json.loads(output.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return None
+
+    def _monitor(self, task_id: str, node: dict[str, Any], state_path: str) -> None:
+        while True:
+            state = self._read_state(node, state_path)
+            if state:
+                status = str(state.get("status") or "running")
+                self.db.update_model_download_task(
+                    task_id,
+                    {
+                        "status": status,
+                        "downloaded_bytes": int(state.get("downloaded_bytes") or 0),
+                        "total_bytes": int(state.get("total_bytes") or 0),
+                        "speed_bps": float(state.get("speed_bps") or 0),
+                        "eta_seconds": state.get("eta_seconds"),
+                        "files_done": int(state.get("files_done") or 0),
+                        "files_total": int(state.get("files_total") or 0),
+                        "remote_pid": int(state.get("pid") or 0),
+                        "error": str(state.get("error") or ""),
+                        "finished_at": int(time.time()) if status in {"completed", "failed", "cancelled"} else None,
+                    },
+                )
+                if status in {"completed", "failed", "cancelled"}:
+                    break
+            time.sleep(1.5)
+        with self._lock:
+            self._threads.pop(task_id, None)
+
+    def start_download(self, payload: dict[str, Any], user: str = "") -> dict[str, Any]:
+        source = _source_key(str(payload.get("source") or ""))
+        repo_id = parse_reference(source, str(payload.get("repo_id") or payload.get("reference") or ""))
+        settings = self.settings()
+        target_path = _safe_path(
+            str(payload.get("target_path") or settings["default_path"]),
+            settings["allowed_roots"],
+        )
+        target_host = str(payload.get("target_host") or "").strip()
+        if not target_host:
+            target_host = self.control._head()["host"]
+        port = int(payload.get("target_port") or self.config.current().ssh_port)
+        target_user = str(payload.get("target_user") or "").strip()
+        revision = str(payload.get("revision") or "").strip()
+        endpoint = self._endpoint(source, payload.get("endpoint"))
+        node = self._node(target_host, port, target_user)
+        command = self._download_command(source, repo_id, target_path, revision)
+        task_id = uuid.uuid4().hex[:12]
+        state_path = f"/tmp/spark-grid-model-downloads/{task_id}.json"
+        log_path = f"/tmp/spark-grid-model-downloads/{task_id}.log"
+        wrapper_payload = {
+            "source": source,
+            "command": command,
+            "target": target_path,
+            "state": state_path,
+            "log": log_path,
+            "endpoint": endpoint,
+            "total_bytes": int(payload.get("total_bytes") or 0),
+        }
+        wrapper = base64.b64encode(REMOTE_DOWNLOAD_SCRIPT.encode()).decode()
+        wrapper_payload64 = base64.b64encode(
+            json.dumps(wrapper_payload).encode()
+        ).decode()
+        python = shlex.split(str(self.config.current().ssh_remote_python or "python3"))
+        remote_script = f"""
+mkdir -p /tmp/spark-grid-model-downloads {shlex.quote(target_path)}
+printf '%s' {shlex.quote(wrapper)} | base64 -d > {shlex.quote('/tmp/spark-grid-model-downloads/' + task_id + '.py')}
+nohup {shlex.join(python)} {shlex.quote('/tmp/spark-grid-model-downloads/' + task_id + '.py')} {shlex.quote(wrapper_payload64)} > {shlex.quote(log_path)} 2>&1 &
+echo $!
+"""
+        now = int(time.time())
+        task = {
+            "id": task_id,
+            "source": source,
+            "repo_id": repo_id,
+            "revision": revision,
+            "endpoint": endpoint,
+            "target_host": target_host,
+            "target_port": port,
+            "target_user": node.get("ssh_user") or target_user,
+            "target_path": target_path,
+            "status": "starting",
+            "total_bytes": int(payload.get("total_bytes") or 0),
+            "downloaded_bytes": 0,
+            "speed_bps": 0,
+            "eta_seconds": None,
+            "files_done": 0,
+            "files_total": 0,
+            "remote_pid": 0,
+            "remote_state": state_path,
+            "remote_log": log_path,
+            "error": "",
+            "created_by": user,
+            "created_at": now,
+            "started_at": now,
+            "updated_at": now,
+            "finished_at": None,
+        }
+        self.db.create_model_download_task(task)
+        try:
+            self._run(node, ["bash", "-lc", remote_script], timeout=30)
+        except Exception as exc:
+            self.db.update_model_download_task(
+                task_id,
+                {
+                    "status": "failed",
+                    "error": str(exc)[:500],
+                    "finished_at": int(time.time()),
+                },
+            )
+            raise RepositoryError(str(exc)) from exc
+        self.db.update_model_download_task(task_id, {"status": "running"})
+        thread = threading.Thread(
+            target=self._monitor,
+            args=(task_id, node, state_path),
+            name=f"model-download-{task_id}",
+            daemon=True,
+        )
+        with self._lock:
+            self._threads[task_id] = thread
+        thread.start()
+        return self.db.get_model_download_task(task_id) or task
+
+    def tasks(self, limit: int = 50) -> list[dict[str, Any]]:
+        return self.db.list_model_download_tasks(limit)
+
+    def task_action(self, task_id: str, action: str) -> dict[str, Any]:
+        task = self.db.get_model_download_task(task_id)
+        if not task:
+            raise RepositoryError("下载任务不存在")
+        if action not in {"pause", "resume", "cancel"}:
+            raise RepositoryError("不支持的下载任务操作")
+        pid = int(task.get("remote_pid") or 0)
+        node = self._node(
+            str(task["target_host"]),
+            int(task["target_port"]),
+            str(task["target_user"]),
+        )
+        signal_name = {"pause": "STOP", "resume": "CONT", "cancel": "TERM"}[action]
+        self._run(
+            node,
+            ["bash", "-lc", f"if [ {pid} -gt 0 ]; then kill -{signal_name} -- -{pid} 2>/dev/null || kill -{signal_name} {pid} 2>/dev/null || true; fi"],
+            timeout=10,
+        )
+        status = {"pause": "paused", "resume": "running", "cancel": "cancelled"}[action]
+        return self.db.update_model_download_task(task_id, {"status": status})
+
+    def task_log(self, task_id: str, lines: int = 120) -> str:
+        task = self.db.get_model_download_task(task_id)
+        if not task:
+            raise RepositoryError("下载任务不存在")
+        node = self._node(
+            str(task["target_host"]),
+            int(task["target_port"]),
+            str(task["target_user"]),
+        )
+        output = self._run(
+            node,
+            [
+                "bash",
+                "-lc",
+                f"tail -n {max(1, min(500, int(lines)))} {shlex.quote(str(task['remote_log']))} 2>/dev/null || true",
+            ],
+            timeout=15,
+        )
+        return output[-12000:]

@@ -79,6 +79,21 @@
     modelLogSearch: "",
     modelLogsLoading: false,
     modelLogsUpdatedAt: 0,
+    repository: {
+      settings: null,
+      tasks: [],
+      results: [],
+      selected: null,
+      localModels: null,
+      searchSource: "huggingface",
+      query: "",
+      scanHost: "",
+      scanPort: 22,
+      scanUser: "",
+      loading: false,
+      taskTimer: null,
+      logTaskId: "",
+    },
     view: "overview",
     selectedNodes: new Set(),
     selectedDiscovery: new Set(),
@@ -117,6 +132,7 @@
   const viewMeta = {
     overview: { eyebrow: "CLUSTER OVERVIEW", title: "集群总览" },
     model: { eyebrow: "MODEL RUNTIME", title: "模型管理" },
+    repo: { eyebrow: "MODEL REPOSITORY", title: "模型仓库" },
     chat: { eyebrow: "CHAT TEST", title: "会话测试" },
     aigc: { eyebrow: "AIGC IMAGE TEST", title: "AIGC 测试" },
     keymgr: { eyebrow: "API KEY", title: "API Key 管理" },
@@ -788,7 +804,7 @@
     });
   }
 
-  const MODEL_VIEWS = new Set(["model", "chat", "aigc", "keymgr"]);
+  const MODEL_VIEWS = new Set(["model", "chat", "aigc", "repo", "keymgr"]);
 
   function navigate(view, loadData = true) {
     if (!viewMeta[view]) view = "overview";
@@ -814,6 +830,7 @@
       if (view === "alerts") loadAlertRules();
       if (view === "chat") loadChatInfo();
       if (view === "aigc") loadAigcPage();
+      if (view === "repo") loadRepository();
       if (view === "keymgr") loadKeyInfo();
       if (view === "audit") loadAudit();
       if (view === "model") {
@@ -834,6 +851,9 @@
     switch (state.view) {
       case "nodes":
         renderNodes();
+        break;
+      case "repo":
+        renderRepository();
         break;
       case "discovery":
         renderDiscovery();
@@ -971,6 +991,16 @@
           <li><strong>可审计</strong>：每次启停 / 切换都会写入"操作审计"，包含操作人与目标服务。</li>
         </ul>
         <p class="model-help-note">服务状态直接读取 systemd（active / inactive / activating 等），可与顶部"推理服务运行态"的容器级监控相互印证。</p>`,
+    },
+    "model-repository": {
+      title: "模型仓库说明",
+      html: `<p>模型仓库使用 HuggingFace / ModelScope 官方 CLI 下载模型，并把下载任务保存在中心服务中。</p>
+        <ul>
+          <li><strong>下载源</strong>：可填写兼容 HuggingFace 或 ModelScope 的镜像地址。</li>
+          <li><strong>目标位置</strong>：可指定已纳管节点 IP、SSH 端口、SSH 用户和保存路径；留空使用 HEAD 节点。</li>
+          <li><strong>安全</strong>：保存路径必须位于允许的模型根目录内；本版本不保存私有 Token，也不自动部署模型。</li>
+          <li><strong>进度</strong>：速度根据目标目录新增字节计算，页面关闭后后台任务仍会继续执行。</li>
+        </ul>`,
     },
     "model-params": {
       title: "关键启动参数说明",
@@ -4996,6 +5026,341 @@
     drawModelThroughputCharts();
   }
 
+  function repositoryTaskStatus(task) {
+    const status = String(task?.status || "unknown");
+    if (status === "completed") return { label: "已完成", cls: "active" };
+    if (status === "failed") return { label: "失败", cls: "failed" };
+    if (status === "paused") return { label: "已暂停", cls: "stopping" };
+    if (status === "cancelled") return { label: "已取消", cls: "inactive" };
+    if (status === "starting") return { label: "准备中", cls: "starting" };
+    return { label: "下载中", cls: "starting" };
+  }
+
+  function repositoryTaskHtml(task) {
+    const info = repositoryTaskStatus(task);
+    const total = Number(task.total_bytes || 0);
+    const downloaded = Number(task.downloaded_bytes || 0);
+    const percent = total > 0 ? Math.min(100, (downloaded / total) * 100) : 0;
+    const speed = Number(task.speed_bps || 0);
+    const eta = task.eta_seconds == null ? "—" : formatDuration(task.eta_seconds);
+    return `
+      <article class="repository-task ${info.cls}">
+        <div class="repository-task-head">
+          <div>
+            <strong>${escapeHtml(task.repo_id || "")}</strong>
+            <span>${escapeHtml(task.source || "")} · ${escapeHtml(task.target_host || "")}:${escapeHtml(task.target_path || "")}</span>
+          </div>
+          <span class="repository-status ${info.cls}">${info.label}</span>
+        </div>
+        <div class="repository-task-progress">
+          <div><i style="width:${percent || (task.status === "running" ? 2 : 0)}%"></i></div>
+          <span>${formatBytes(downloaded)}${total ? ` / ${formatBytes(total)}` : ""} · ${percent ? `${percent.toFixed(1)}%` : "计算中"}</span>
+        </div>
+        <div class="repository-task-meta">
+          <span>${formatBytes(speed)}/s</span>
+          <span>ETA ${escapeHtml(eta)}</span>
+          <span>${escapeHtml(task.revision || "默认版本")}</span>
+          ${task.error ? `<span class="error">${escapeHtml(task.error)}</span>` : ""}
+        </div>
+        <div class="repository-task-actions">
+          ${task.status === "running" ? `<button class="button ghost compact" data-action="repository-task" data-id="${escapeHtml(task.id)}" data-task-action="pause">${icon("pause")}<span>暂停</span></button>` : ""}
+          ${task.status === "paused" ? `<button class="button ghost compact" data-action="repository-task" data-id="${escapeHtml(task.id)}" data-task-action="resume">${icon("play")}<span>继续</span></button>` : ""}
+          ${["running", "paused", "starting"].includes(task.status) ? `<button class="button ghost compact danger" data-action="repository-task" data-id="${escapeHtml(task.id)}" data-task-action="cancel">${icon("square")}<span>取消</span></button>` : ""}
+          <button class="button ghost compact" data-action="repository-task-log" data-id="${escapeHtml(task.id)}">${icon("terminal")}<span>日志</span></button>
+        </div>
+      </article>
+    `;
+  }
+
+  function repositorySearchResultHtml(model) {
+    return `
+      <article class="repository-result">
+        <div class="repository-result-main">
+          <div class="repository-result-title">
+            <strong>${escapeHtml(model.name || model.repo_id)}</strong>
+            <span>${escapeHtml(model.repo_id || "")}</span>
+          </div>
+          <div class="repository-tags">
+            ${(model.tags || []).slice(0, 10).map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}
+          </div>
+        </div>
+        <div class="repository-result-side">
+          <strong>${model.size ? formatBytes(model.size) : "大小未知"}</strong>
+          <span>${escapeHtml(model.license || model.pipeline_tag || model.source || "")}</span>
+          <button class="button secondary compact" data-action="repository-download" data-repo="${escapeHtml(model.repo_id || "")}">${icon("download")}<span>下载</span></button>
+        </div>
+      </article>
+    `;
+  }
+
+  function renderRepository() {
+    const repo = state.repository;
+    if (!repo.settings) {
+      $("#content").innerHTML = `
+        ${pageHead("模型仓库", "正在读取仓库配置", `<button class="button secondary compact" data-action="repository-refresh">${icon("refresh-cw")}<span>刷新</span></button>`, "model-repository")}
+        <div class="panel"><div class="empty-state"><div class="empty-state-icon">${icon("loader-circle", "spin")}</div><strong>正在连接模型仓库服务</strong></div></div>
+      `;
+      refreshIcons($("#content"));
+      return;
+    }
+    const settings = repo.settings;
+    const tasks = repo.tasks || [];
+    const activeTasks = tasks.filter((task) => ["running", "starting", "paused"].includes(task.status));
+    const localModels = repo.localModels || [];
+    const sourceOptions = [
+      ["huggingface", "HuggingFace"],
+      ["modelscope", "ModelScope"],
+    ].map(([value, label]) => `<option value="${value}" ${repo.searchSource === value ? "selected" : ""}>${label}</option>`).join("");
+    const taskHtml = tasks.length
+      ? tasks.map(repositoryTaskHtml).join("")
+      : '<div class="repository-empty">还没有下载任务</div>';
+    const localHtml = localModels.length
+      ? localModels.map((model) => `
+        <article class="repository-local-row">
+          <div><strong>${escapeHtml(model.name || "")}</strong><span>${escapeHtml(model.path || "")}</span></div>
+          <div class="repository-tags">${(model.tags || []).map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}</div>
+          <div><strong>${formatBytes(model.size || 0)}</strong><span>${formatNumber(model.file_count || 0, 0)} files</span></div>
+        </article>
+      `).join("")
+      : '<div class="repository-empty">还没有扫描本地模型</div>';
+    $("#content").innerHTML = `
+      ${pageHead("模型仓库", "HuggingFace / ModelScope 双源下载与本地模型管理", `<button class="button secondary compact" data-action="repository-refresh">${icon("refresh-cw")}<span>刷新</span></button>`, "model-repository")}
+      <div class="repository-layout">
+        <section class="repository-main">
+          <div class="repository-search-panel">
+            <div class="repository-panel-head"><h3>在线下载 <small>REMOTE SOURCES</small></h3><span>${activeTasks.length} 个活动任务</span></div>
+            <div class="repository-search-row">
+              <select class="select" id="repositorySource">${sourceOptions}</select>
+              <input class="text-input" id="repositoryQuery" value="${escapeHtml(repo.query || "")}" placeholder="输入模型ID，例如 Qwen/Qwen-Image-2.1-Turbo">
+              <button class="button primary-button compact" data-action="repository-search">${icon("search")}<span>查询</span></button>
+            </div>
+            <div class="repository-hint">ModelScope 建议输入完整 organization/model；HuggingFace 支持关键词搜索。</div>
+            <div class="repository-results">${repo.results.length ? repo.results.map(repositorySearchResultHtml).join("") : '<div class="repository-empty">输入模型ID后查询模型信息</div>'}</div>
+          </div>
+          <div class="repository-tasks-panel">
+            <div class="repository-panel-head"><h3>下载任务 <small>DOWNLOAD TASKS</small></h3><span>${tasks.length} 条记录</span></div>
+            <div class="repository-tasks">${taskHtml}</div>
+          </div>
+        </section>
+        <aside class="repository-side">
+          <section class="repository-settings-panel">
+            <div class="repository-panel-head"><h3>源与目录 <small>SETTINGS</small></h3></div>
+            <label class="field"><span>HuggingFace 镜像</span><input class="text-input" id="repositoryHfEndpoint" value="${escapeHtml(settings.hf_endpoint || "")}"></label>
+            <label class="field"><span>ModelScope 地址</span><input class="text-input" id="repositoryMsEndpoint" value="${escapeHtml(settings.modelscope_endpoint || "")}"></label>
+            <label class="field"><span>HF CLI</span><input class="text-input" id="repositoryHfCli" value="${escapeHtml(settings.hf_cli || "")}"></label>
+            <label class="field"><span>ModelScope CLI</span><input class="text-input" id="repositoryMsCli" value="${escapeHtml(settings.modelscope_cli || "")}"></label>
+            <label class="field"><span>默认保存路径</span><input class="text-input" id="repositoryDefaultPath" value="${escapeHtml(settings.default_path || "/models")}"></label>
+            <label class="field"><span>允许的模型根目录</span><textarea class="textarea repository-roots" id="repositoryAllowedRoots">${escapeHtml((settings.allowed_roots || []).join("\n"))}</textarea></label>
+            <label class="field"><span>扫描根目录</span><textarea class="textarea repository-roots" id="repositoryScanRoots">${escapeHtml((settings.scan_roots || []).join("\n"))}</textarea></label>
+            <button class="button secondary compact" data-action="repository-settings-save">${icon("save")}<span>保存设置</span></button>
+          </section>
+          <section class="repository-scan-panel">
+            <div class="repository-panel-head"><h3>现有模型 <small>LOCAL MODELS</small></h3><span>${localModels.length} 个</span></div>
+            <div class="repository-scan-row">
+              <input class="text-input" id="repositoryScanHost" value="${escapeHtml(repo.scanHost || "")}" placeholder="节点IP，留空为HEAD">
+              <input class="text-input" id="repositoryScanPort" type="number" value="${escapeHtml(repo.scanPort || 22)}" placeholder="22">
+              <input class="text-input" id="repositoryScanUser" value="${escapeHtml(repo.scanUser || "")}" placeholder="SSH用户">
+              <button class="button ghost compact" data-action="repository-scan">${icon("radar")}<span>扫描</span></button>
+            </div>
+            <div class="repository-local-list">${localHtml}</div>
+          </section>
+        </aside>
+      </div>
+    `;
+    refreshIcons($("#content"));
+  }
+
+  async function loadRepository() {
+    const repo = state.repository;
+    try {
+      const [settings, tasks] = await Promise.all([
+        api("/api/model/repository/settings"),
+        api("/api/model/repository/tasks?limit=50"),
+      ]);
+      repo.settings = settings.settings || {};
+      repo.tasks = tasks.tasks || [];
+    } catch (error) {
+      showToast(error.message, "error");
+    }
+    renderRepository();
+    startRepositoryTaskPolling();
+  }
+
+  async function refreshRepositoryTasks() {
+    try {
+      const payload = await api("/api/model/repository/tasks?limit=50");
+      state.repository.tasks = payload.tasks || [];
+      if (state.view === "repo") renderRepository();
+    } catch (error) {
+      if (error.status !== 401) showToast(error.message, "error");
+    }
+  }
+
+  function startRepositoryTaskPolling() {
+    const repo = state.repository;
+    if (repo.taskTimer) return;
+    repo.taskTimer = window.setInterval(async () => {
+      await refreshRepositoryTasks();
+      if (!state.repository.tasks.some((task) => ["running", "starting", "paused"].includes(task.status))) {
+        window.clearInterval(repo.taskTimer);
+        repo.taskTimer = null;
+      }
+    }, 2000);
+  }
+
+  async function searchRepositoryModels() {
+    const source = $("#repositorySource")?.value || "huggingface";
+    const query = String($("#repositoryQuery")?.value || "").trim();
+    if (!query) {
+      showToast("请输入模型 ID 或关键词", "error");
+      return;
+    }
+    state.repository.searchSource = source;
+    state.repository.query = query;
+    try {
+      const result = await api("/api/model/repository/search", {
+        method: "POST",
+        body: { source, query },
+      });
+      state.repository.results = result.items || [];
+      renderRepository();
+    } catch (error) {
+      showToast(error.message, "error");
+    }
+  }
+
+  async function saveRepositorySettings() {
+    const roots = String($("#repositoryAllowedRoots")?.value || "")
+      .split(/\s+/)
+      .map((value) => value.trim())
+      .filter(Boolean);
+    const scanRoots = String($("#repositoryScanRoots")?.value || "")
+      .split(/\s+/)
+      .map((value) => value.trim())
+      .filter(Boolean);
+    try {
+      const result = await api("/api/model/repository/settings", {
+        method: "PATCH",
+        body: {
+          hf_endpoint: $("#repositoryHfEndpoint")?.value || "",
+          modelscope_endpoint: $("#repositoryMsEndpoint")?.value || "",
+          hf_cli: $("#repositoryHfCli")?.value || "",
+          modelscope_cli: $("#repositoryMsCli")?.value || "",
+          default_path: $("#repositoryDefaultPath")?.value || "",
+          allowed_roots: roots,
+          scan_roots: scanRoots,
+        },
+      });
+      state.repository.settings = result.settings || {};
+      showToast("模型仓库设置已保存");
+      renderRepository();
+    } catch (error) {
+      showToast(error.message, "error");
+    }
+  }
+
+  async function scanRepositoryModels() {
+    state.repository.scanHost = String($("#repositoryScanHost")?.value || "").trim();
+    state.repository.scanPort = Number($("#repositoryScanPort")?.value || 22);
+    state.repository.scanUser = String($("#repositoryScanUser")?.value || "").trim();
+    try {
+      const result = await api("/api/model/repository/scan", {
+        method: "POST",
+        body: {
+          target_host: state.repository.scanHost,
+          target_port: state.repository.scanPort,
+          target_user: state.repository.scanUser,
+        },
+      });
+      state.repository.localModels = result.models || [];
+      state.repository.storage = result.storage || [];
+      renderRepository();
+    } catch (error) {
+      showToast(error.message, "error");
+    }
+  }
+
+  function openRepositoryDownload(model) {
+    const settings = state.repository.settings || {};
+    const nodes = state.dashboard?.nodes || [];
+    const endpoint =
+      model.source === "huggingface"
+        ? settings.hf_endpoint
+        : settings.modelscope_endpoint;
+    openModal(`
+      <div class="modal wide">
+        <div class="modal-head"><h3>下载模型</h3><button class="icon-button subtle" data-action="close-modal">${icon("x")}</button></div>
+        <div class="modal-body">
+          <div class="repository-download-model">
+            <strong>${escapeHtml(model.name || model.repo_id)}</strong>
+            <span>${escapeHtml(model.repo_id || "")} · ${model.size ? formatBytes(model.size) : "大小未知"}</span>
+            <div class="repository-tags">${(model.tags || []).slice(0, 12).map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}</div>
+          </div>
+          <div class="form-grid">
+            <label class="field"><span>目标节点 IP</span><input class="text-input" id="repositoryDownloadHost" value="${escapeHtml(nodes[0]?.host || "")}" placeholder="留空使用 HEAD"></label>
+            <label class="field"><span>SSH 端口</span><input class="text-input" id="repositoryDownloadPort" type="number" value="22"></label>
+            <label class="field"><span>SSH 用户</span><input class="text-input" id="repositoryDownloadUser" value="${escapeHtml(settings.default_user || "")}" placeholder="留空使用平台默认"></label>
+            <label class="field"><span>保存路径</span><input class="text-input" id="repositoryDownloadPath" value="${escapeHtml(settings.default_path || "/models")}/${escapeHtml((model.name || "model").replace(/[^A-Za-z0-9_.-]/g, "-"))}"></label>
+            <label class="field"><span>Revision</span><input class="text-input" id="repositoryDownloadRevision" value=""></label>
+            <label class="field"><span>下载源地址</span><input class="text-input" id="repositoryDownloadEndpoint" value="${escapeHtml(endpoint || "")}"></label>
+          </div>
+          <input type="hidden" id="repositoryDownloadSource" value="${escapeHtml(model.source || "")}">
+          <input type="hidden" id="repositoryDownloadRepo" value="${escapeHtml(model.repo_id || "")}">
+          <input type="hidden" id="repositoryDownloadTotal" value="${escapeHtml(model.size || 0)}">
+        </div>
+        <div class="modal-foot"><button class="button secondary" data-action="close-modal">取消</button><button class="button primary-button" data-action="repository-start-download">${icon("download")}<span>开始下载</span></button></div>
+      </div>
+    `);
+  }
+
+  async function startRepositoryDownload() {
+    try {
+      const result = await api("/api/model/repository/tasks", {
+        method: "POST",
+        body: {
+          source: $("#repositoryDownloadSource")?.value || "",
+          repo_id: $("#repositoryDownloadRepo")?.value || "",
+          target_host: $("#repositoryDownloadHost")?.value || "",
+          target_port: Number($("#repositoryDownloadPort")?.value || 22),
+          target_user: $("#repositoryDownloadUser")?.value || "",
+          target_path: $("#repositoryDownloadPath")?.value || "",
+          revision: $("#repositoryDownloadRevision")?.value || "",
+          endpoint: $("#repositoryDownloadEndpoint")?.value || "",
+          total_bytes: Number($("#repositoryDownloadTotal")?.value || 0),
+        },
+      });
+      closeModal();
+      showToast("下载任务已提交");
+      await refreshRepositoryTasks();
+      startRepositoryTaskPolling();
+    } catch (error) {
+      showToast(error.message, "error");
+    }
+  }
+
+  async function repositoryTaskAction(taskId, action) {
+    try {
+      await api(`/api/model/repository/tasks/${encodeURIComponent(taskId)}/action`, {
+        method: "POST",
+        body: { action },
+      });
+      await refreshRepositoryTasks();
+    } catch (error) {
+      showToast(error.message, "error");
+    }
+  }
+
+  async function showRepositoryTaskLog(taskId) {
+    try {
+      const result = await api(`/api/model/repository/log?id=${encodeURIComponent(taskId)}&lines=160`);
+      openModal(`
+        <div class="modal wide"><div class="modal-head"><h3>下载日志</h3><button class="icon-button subtle" data-action="close-modal">${icon("x")}</button></div><div class="modal-body"><pre class="repository-log-output">${escapeHtml(result.log || "暂无日志")}</pre></div></div>
+      `);
+    } catch (error) {
+      showToast(error.message, "error");
+    }
+  }
+
   function settingFieldHtml(field, rawValue) {
     const value = rawValue ?? field.value ?? field.default;
     const isBoolean = field.type === "bool";
@@ -6031,6 +6396,28 @@
           askModelServiceAction("stop", actionElement.dataset.unit);
         } else if (action === "model-service-switch") {
           askModelServiceAction("switch", actionElement.dataset.unit);
+        } else if (action === "repository-refresh") {
+          await loadRepository();
+        } else if (action === "repository-search") {
+          await searchRepositoryModels();
+        } else if (action === "repository-settings-save") {
+          await saveRepositorySettings();
+        } else if (action === "repository-scan") {
+          await scanRepositoryModels();
+        } else if (action === "repository-download") {
+          const model = state.repository.results.find(
+            (item) => String(item.repo_id) === String(actionElement.dataset.repo),
+          );
+          if (model) openRepositoryDownload(model);
+        } else if (action === "repository-start-download") {
+          await startRepositoryDownload();
+        } else if (action === "repository-task") {
+          await repositoryTaskAction(
+            actionElement.dataset.id,
+            actionElement.dataset.taskAction,
+          );
+        } else if (action === "repository-task-log") {
+          await showRepositoryTaskLog(actionElement.dataset.id);
         } else if (action === "open-help") {
           openHelp(actionElement.dataset.help);
         } else if (action === "chat-send") {
@@ -6374,6 +6761,14 @@
     state.dashboard = null;
     state.discovery = null;
     state.modelOverview = null;
+    if (state.repository.taskTimer) {
+      window.clearInterval(state.repository.taskTimer);
+      state.repository.taskTimer = null;
+    }
+    state.repository.settings = null;
+    state.repository.tasks = [];
+    state.repository.results = [];
+    state.repository.localModels = null;
     state.modelLogs = [];
     state.modelLogsUpdatedAt = 0;
     state.aigc.apiKey = "";

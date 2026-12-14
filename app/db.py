@@ -121,6 +121,36 @@ CREATE TABLE IF NOT EXISTS aigc_config (
     api_key_ciphertext TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS model_download_tasks (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    revision TEXT NOT NULL DEFAULT '',
+    endpoint TEXT NOT NULL DEFAULT '',
+    target_host TEXT NOT NULL,
+    target_port INTEGER NOT NULL DEFAULT 22,
+    target_user TEXT NOT NULL DEFAULT '',
+    target_path TEXT NOT NULL,
+    status TEXT NOT NULL,
+    total_bytes INTEGER NOT NULL DEFAULT 0,
+    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+    speed_bps REAL NOT NULL DEFAULT 0,
+    eta_seconds INTEGER,
+    files_done INTEGER NOT NULL DEFAULT 0,
+    files_total INTEGER NOT NULL DEFAULT 0,
+    remote_pid INTEGER NOT NULL DEFAULT 0,
+    remote_state TEXT NOT NULL DEFAULT '',
+    remote_log TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_model_download_tasks_created
+    ON model_download_tasks(created_at DESC);
 """
 
 
@@ -1045,6 +1075,91 @@ class Database:
         with self.connect() as connection:
             rows = connection.execute(
                 "SELECT * FROM audit_logs ORDER BY ts DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def create_model_download_task(self, task: dict[str, Any]) -> dict[str, Any]:
+        fields = (
+            "id",
+            "source",
+            "repo_id",
+            "revision",
+            "endpoint",
+            "target_host",
+            "target_port",
+            "target_user",
+            "target_path",
+            "status",
+            "total_bytes",
+            "downloaded_bytes",
+            "speed_bps",
+            "eta_seconds",
+            "files_done",
+            "files_total",
+            "remote_pid",
+            "remote_state",
+            "remote_log",
+            "error",
+            "created_by",
+            "created_at",
+            "started_at",
+            "updated_at",
+            "finished_at",
+        )
+        values = [task.get(field) for field in fields]
+        placeholders = ",".join("?" for _ in fields)
+        with self.connect() as connection:
+            connection.execute(
+                f"INSERT INTO model_download_tasks({','.join(fields)}) "
+                f"VALUES ({placeholders})",
+                values,
+            )
+        return self.get_model_download_task(str(task["id"])) or {}
+
+    def update_model_download_task(
+        self, task_id: str, fields: dict[str, Any]
+    ) -> dict[str, Any]:
+        allowed = {
+            "status",
+            "total_bytes",
+            "downloaded_bytes",
+            "speed_bps",
+            "eta_seconds",
+            "files_done",
+            "files_total",
+            "remote_pid",
+            "remote_state",
+            "remote_log",
+            "error",
+            "started_at",
+            "updated_at",
+            "finished_at",
+        }
+        updates = {key: value for key, value in fields.items() if key in allowed}
+        if not updates:
+            return self.get_model_download_task(task_id) or {}
+        updates["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in updates)
+        with self.connect() as connection:
+            connection.execute(
+                f"UPDATE model_download_tasks SET {assignments} WHERE id = ?",
+                [*updates.values(), task_id],
+            )
+        return self.get_model_download_task(task_id) or {}
+
+    def get_model_download_task(self, task_id: str) -> dict[str, Any] | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM model_download_tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_model_download_tasks(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM model_download_tasks "
+                "ORDER BY created_at DESC LIMIT ?",
+                (max(1, min(200, int(limit))),),
             ).fetchall()
         return [dict(row) for row in rows]
 
