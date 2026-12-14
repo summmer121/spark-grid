@@ -1230,7 +1230,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.6.6")
+        self.assertEqual(info["version"], "0.6.7")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)
@@ -1752,6 +1752,38 @@ class HttpIntegrationTests(unittest.TestCase):
             ]["note"],
             "production",
         )
+
+    def test_model_repository_scan_cache_survives_settings_save(self) -> None:
+        self.login()
+        cache = {
+            "host": "192.0.2.14",
+            "port": 22,
+            "user": "spark",
+            "roots": ["/models"],
+            "models": [{"name": "cached-model", "path": "/models/cached-model"}],
+            "storage": [],
+            "generated_at": 1765756800,
+        }
+        self.application.db.update_settings(
+            {"model_repository_local_cache": cache}
+        )
+
+        status, updated = self.request(
+            "/api/model/repository/settings",
+            "PATCH",
+            {
+                "default_host": "192.0.2.14",
+                "default_port": 22,
+                "default_user": "spark",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(updated["settings"]["default_host"], "192.0.2.14")
+
+        status, payload = self.request("/api/model/repository/settings")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["local_scan"]["generated_at"], 1765756800)
+        self.assertEqual(payload["local_scan"]["models"][0]["name"], "cached-model")
 
 
 class ModelAIGCValidationTests(unittest.TestCase):

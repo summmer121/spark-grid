@@ -837,6 +837,7 @@ rm -f {shlex.quote(remote_bundle)}
             return None
 
     def _monitor(self, task_id: str, node: dict[str, Any], state_path: str) -> None:
+        final_status = ""
         while True:
             current = self.db.get_model_download_task(task_id)
             current_status = str((current or {}).get("status") or "")
@@ -863,10 +864,29 @@ rm -f {shlex.quote(remote_bundle)}
                     },
                 )
                 if status in {"completed", "failed", "cancelled"}:
+                    final_status = status
                     break
             time.sleep(1.5)
+        if final_status == "completed":
+            task = self.db.get_model_download_task(task_id) or {}
+            threading.Thread(
+                target=self._scan_after_download,
+                args=(
+                    str(task.get("target_host") or ""),
+                    int(task.get("target_port") or 22),
+                    str(task.get("target_user") or ""),
+                ),
+                name=f"model-download-scan-{task_id}",
+                daemon=True,
+            ).start()
         with self._lock:
             self._threads.pop(task_id, None)
+
+    def _scan_after_download(self, host: str, port: int, user: str) -> None:
+        try:
+            self.scan(host, port, user)
+        except Exception:
+            return
 
     def start(self) -> None:
         """Resume monitoring of downloads that survived a webserver restart."""

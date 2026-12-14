@@ -5448,8 +5448,7 @@
     }
     renderRepository();
     startRepositoryTaskPolling();
-    const age = Date.now() / 1000 - Number(repo.localModelsUpdatedAt || 0);
-    if (!repo.localModelsUpdatedAt || age > 300) {
+    if (!repo.localModelsUpdatedAt) {
       window.setTimeout(() => scanRepositoryModels(true), 500);
     }
   }
