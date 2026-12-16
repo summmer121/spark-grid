@@ -714,11 +714,11 @@ def _config_fields(settings: Settings) -> tuple[ConfigField, ...]:
             "model", "float", _env_float("SPARK_MODEL_LOGS_CACHE", 4), 0, 300, "秒"
         ),
         ConfigField(
-            "model_history_minutes", "吞吐曲线时长", "模型 P/D 吞吐历史窗口。",
+            "model_history_minutes", "模型曲线时长", "模型 KPI 与 P/D 吞吐历史窗口。",
             "model", "int", _env_int("SPARK_MODEL_HISTORY_MINUTES", 30), 1, 1440, "分钟"
         ),
         ConfigField(
-            "model_history_buckets", "吞吐曲线点数", "模型 P/D 吞吐历史分桶数量。",
+            "model_history_buckets", "模型曲线点数", "模型 KPI 与 P/D 吞吐历史分桶数量。",
             "model", "int", _env_int("SPARK_MODEL_HISTORY_BUCKETS", 30), 2, 1440
         ),
         ConfigField(

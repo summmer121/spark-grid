@@ -893,6 +893,7 @@ class ModelMonitor:
                 engine,
                 inference.get("prefill_tokens_per_sec"),
                 inference.get("decode_tokens_per_sec"),
+                metrics=inference,
             )
             throughput_history = self.db.load_model_throughput_history(
                 process_started_at,
@@ -964,6 +965,20 @@ class ModelMonitor:
         with self._lock:
             self._overview_cache = (now, result)
         return result
+
+    def history(self, metric: str, minutes: int = 30) -> dict[str, Any]:
+        config = self._current()
+        overview = self.overview()
+        throughput = overview.get("throughput_history") or {}
+        process_started_at = throughput.get("process_started_at")
+        if not process_started_at:
+            process_started_at = (overview.get("container") or {}).get("started_at")
+        return self.db.load_model_metric_history(
+            str(process_started_at or ""),
+            metric,
+            minutes=int(minutes),
+            buckets=max(2, int(getattr(config, "ui_history_points", 120) or 120)),
+        )
 
     def _fetch_logs(
         self,

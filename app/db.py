@@ -78,7 +78,13 @@ CREATE TABLE IF NOT EXISTS model_throughput_history (
     process_started_at TEXT NOT NULL,
     engine TEXT NOT NULL,
     prefill_tokens_per_sec REAL,
-    decode_tokens_per_sec REAL
+    decode_tokens_per_sec REAL,
+    running_requests REAL,
+    queued_requests REAL,
+    pending_tokens REAL,
+    full_token_usage_pct REAL,
+    accept_rate_pct REAL,
+    prefix_cache_hit_rate_pct REAL
 );
 
 CREATE INDEX IF NOT EXISTS idx_model_throughput_started_ts
@@ -231,6 +237,17 @@ class Database:
             self._ensure_column(
                 connection, "metrics_history", "load_1", "REAL"
             )
+            for column in (
+                "running_requests",
+                "queued_requests",
+                "pending_tokens",
+                "full_token_usage_pct",
+                "accept_rate_pct",
+                "prefix_cache_hit_rate_pct",
+            ):
+                self._ensure_column(
+                    connection, "model_throughput_history", column, "REAL"
+                )
             self._ensure_column(
                 connection, "discovered_nodes", "ssh_user", "TEXT NOT NULL DEFAULT ''"
             )
@@ -551,14 +568,28 @@ class Database:
         prefill_tokens_per_sec: float | None,
         decode_tokens_per_sec: float | None,
         timestamp: int | None = None,
+        metrics: dict[str, Any] | None = None,
     ) -> None:
+        def numeric(name: str) -> float | None:
+            value = (metrics or {}).get(name)
+            if value is None or isinstance(value, bool):
+                return None
+            try:
+                parsed = float(value)
+            except (TypeError, ValueError):
+                return None
+            return parsed if parsed == parsed else None
+
         with self.connect() as connection:
             connection.execute(
                 """
                 INSERT INTO model_throughput_history(
                     ts, process_started_at, engine,
-                    prefill_tokens_per_sec, decode_tokens_per_sec
-                ) VALUES (?, ?, ?, ?, ?)
+                    prefill_tokens_per_sec, decode_tokens_per_sec,
+                    running_requests, queued_requests, pending_tokens,
+                    full_token_usage_pct, accept_rate_pct,
+                    prefix_cache_hit_rate_pct
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     timestamp if timestamp is not None else _now(),
@@ -566,6 +597,12 @@ class Database:
                     engine,
                     prefill_tokens_per_sec,
                     decode_tokens_per_sec,
+                    numeric("running_requests"),
+                    numeric("queued_requests"),
+                    numeric("pending_tokens"),
+                    numeric("full_token_usage_pct"),
+                    numeric("accept_rate_pct"),
+                    numeric("prefix_cache_hit_rate_pct"),
                 ),
             )
 
@@ -586,7 +623,13 @@ class Database:
                 SELECT
                     CAST(ts / ? AS INTEGER) * ? AS bucket_ts,
                     AVG(prefill_tokens_per_sec) AS prefill_tokens_per_sec,
-                    AVG(decode_tokens_per_sec) AS decode_tokens_per_sec
+                    AVG(decode_tokens_per_sec) AS decode_tokens_per_sec,
+                    AVG(running_requests) AS running_requests,
+                    AVG(queued_requests) AS queued_requests,
+                    AVG(pending_tokens) AS pending_tokens,
+                    AVG(full_token_usage_pct) AS full_token_usage_pct,
+                    AVG(accept_rate_pct) AS accept_rate_pct,
+                    AVG(prefix_cache_hit_rate_pct) AS prefix_cache_hit_rate_pct
                 FROM model_throughput_history
                 WHERE process_started_at = ? AND ts >= ?
                 GROUP BY CAST(ts / ? AS INTEGER)
@@ -601,6 +644,10 @@ class Database:
                 ),
             ).fetchall()
         by_bucket = {int(row["bucket_ts"]): dict(row) for row in rows}
+
+        def rounded(value: Any) -> float | None:
+            return round(float(value), 2) if value is not None else None
+
         points = []
         for index in range(buckets):
             bucket_ts = start_bucket + index * bucket_seconds
@@ -608,16 +655,14 @@ class Database:
             points.append(
                 {
                     "ts": bucket_ts,
-                    "prefill_tokens_per_sec": (
-                        round(float(row["prefill_tokens_per_sec"]), 2)
-                        if row.get("prefill_tokens_per_sec") is not None
-                        else None
-                    ),
-                    "decode_tokens_per_sec": (
-                        round(float(row["decode_tokens_per_sec"]), 2)
-                        if row.get("decode_tokens_per_sec") is not None
-                        else None
-                    ),
+                    "prefill_tokens_per_sec": rounded(row.get("prefill_tokens_per_sec")),
+                    "decode_tokens_per_sec": rounded(row.get("decode_tokens_per_sec")),
+                    "running_requests": rounded(row.get("running_requests")),
+                    "queued_requests": rounded(row.get("queued_requests")),
+                    "pending_tokens": rounded(row.get("pending_tokens")),
+                    "full_token_usage_pct": rounded(row.get("full_token_usage_pct")),
+                    "accept_rate_pct": rounded(row.get("accept_rate_pct")),
+                    "prefix_cache_hit_rate_pct": rounded(row.get("prefix_cache_hit_rate_pct")),
                 }
             )
         return {
@@ -626,6 +671,138 @@ class Database:
             "process_started_at": process_started_at,
             "points": points,
         }
+
+    def load_model_metric_history(
+        self,
+        process_started_at: str,
+        metric: str,
+        minutes: int = 30,
+        buckets: int = 120,
+        now: int | None = None,
+    ) -> dict[str, Any]:
+        columns = {
+            "running": "running_requests",
+            "queue": "queued_requests",
+            "prefill": "prefill_tokens_per_sec",
+            "decode": "decode_tokens_per_sec",
+            "pending": "pending_tokens",
+            "kv": "full_token_usage_pct",
+            "accept": "accept_rate_pct",
+            "cached": "prefix_cache_hit_rate_pct",
+        }
+        column = columns.get(str(metric))
+        if not column:
+            raise ValueError("不支持的模型指标")
+        minutes = max(1, int(minutes))
+        buckets = max(2, int(buckets))
+        current = now if now is not None else _now()
+        bucket_seconds = max(1, (minutes * 60 + buckets - 1) // buckets)
+        current_bucket = current - current % bucket_seconds
+        start_bucket = current_bucket - (buckets - 1) * bucket_seconds
+        result: dict[str, Any] = {
+            "metric": metric,
+            "window_minutes": minutes,
+            "bucket_seconds": bucket_seconds,
+            "process_started_at": process_started_at,
+            "points": [],
+            "peak": None,
+            "latest": None,
+            "average": None,
+            "sample_count": 0,
+        }
+        if not process_started_at:
+            return result
+        with self.connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT
+                    CAST(ts / ? AS INTEGER) * ? AS bucket_ts,
+                    AVG({column}) AS value
+                FROM model_throughput_history
+                WHERE process_started_at = ? AND ts >= ? AND ts <= ?
+                  AND {column} IS NOT NULL
+                GROUP BY CAST(ts / ? AS INTEGER)
+                ORDER BY bucket_ts
+                """,
+                (
+                    bucket_seconds,
+                    bucket_seconds,
+                    process_started_at,
+                    start_bucket,
+                    current,
+                    bucket_seconds,
+                ),
+            ).fetchall()
+            summary = connection.execute(
+                f"""
+                SELECT
+                    COUNT({column}) AS sample_count,
+                    AVG({column}) AS average
+                FROM model_throughput_history
+                WHERE process_started_at = ? AND ts >= ? AND ts <= ?
+                  AND {column} IS NOT NULL
+                """,
+                (process_started_at, start_bucket, current),
+            ).fetchone()
+            peak_row = connection.execute(
+                f"""
+                SELECT ts, {column} AS value
+                FROM model_throughput_history
+                WHERE process_started_at = ? AND ts >= ? AND ts <= ?
+                  AND {column} IS NOT NULL
+                ORDER BY {column} DESC, ts DESC
+                LIMIT 1
+                """,
+                (process_started_at, start_bucket, current),
+            ).fetchone()
+            latest_row = connection.execute(
+                f"""
+                SELECT ts, {column} AS value
+                FROM model_throughput_history
+                WHERE process_started_at = ? AND ts >= ? AND ts <= ?
+                  AND {column} IS NOT NULL
+                ORDER BY ts DESC
+                LIMIT 1
+                """,
+                (process_started_at, start_bucket, current),
+            ).fetchone()
+        by_bucket = {
+            int(row["bucket_ts"]): round(float(row["value"]), 2) for row in rows
+        }
+        points = []
+        for index in range(buckets):
+            bucket_ts = start_bucket + index * bucket_seconds
+            points.append({"ts": bucket_ts, "value": by_bucket.get(bucket_ts)})
+        result.update(
+            {
+                "points": points,
+                "peak": (
+                    {
+                        "ts": int(peak_row["ts"]),
+                        "value": round(float(peak_row["value"]), 2),
+                    }
+                    if peak_row is not None and peak_row["value"] is not None
+                    else None
+                ),
+                "latest": (
+                    {
+                        "ts": int(latest_row["ts"]),
+                        "value": round(float(latest_row["value"]), 2),
+                    }
+                    if latest_row is not None and latest_row["value"] is not None
+                    else None
+                ),
+                "average": (
+                    round(float(summary["average"]), 2)
+                    if summary is not None and summary["average"] is not None
+                    else None
+                ),
+                "sample_count": (
+                    int(summary["sample_count"] or 0) if summary is not None else 0
+                ),
+            }
+        )
+        return result
 
     def mark_node_offline(self, node_id: int) -> None:
         with self.connect() as connection:

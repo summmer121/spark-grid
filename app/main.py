@@ -579,6 +579,24 @@ class SparkGridHandler(BaseHTTPRequestHandler):
                     self._json(self.app.dashboard())
                 elif parsed.path == "/api/model/overview":
                     self._json(self.app.model_monitor.overview())
+                elif parsed.path == "/api/model/history":
+                    config = self.app.config.current()
+                    query = urllib.parse.parse_qs(parsed.query)
+                    metric = str((query.get("metric") or ["running"])[0])
+                    history_min = min(int(value) for value in config.ui_history_ranges)
+                    history_max = max(int(value) for value in config.ui_history_ranges)
+                    minutes = _safe_int(
+                        (query.get("minutes") or [config.ui_history_minutes])[0],
+                        int(config.ui_history_minutes),
+                        history_min,
+                        history_max,
+                    )
+                    try:
+                        self._json(
+                            self.app.model_monitor.history(metric, minutes)
+                        )
+                    except ValueError as exc:
+                        self._error(400, str(exc))
                 elif parsed.path == "/api/model/services":
                     self._json(self.app.model_control.list_services())
                 elif parsed.path == "/api/model/repository/settings":

@@ -269,6 +269,108 @@ class DatabaseTests(unittest.TestCase):
                 )
             )
 
+    def test_model_kpi_history(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(Path(directory) / "test.db")
+            started_at = "2026-11-20T08:50:42Z"
+            now = 1_800_000_000
+            for offset, usage in [(125, 10.0), (65, 20.0), (5, 30.0)]:
+                db.record_model_throughput(
+                    started_at,
+                    "vllm",
+                    usage + 100,
+                    usage + 10,
+                    timestamp=now - offset,
+                    metrics={
+                        "running_requests": usage,
+                        "queued_requests": usage * 2,
+                        "pending_tokens": usage * 10,
+                        "full_token_usage_pct": usage,
+                        "accept_rate_pct": 100 - usage,
+                        "prefix_cache_hit_rate_pct": usage + 50,
+                    },
+                )
+            history = db.load_model_metric_history(
+                started_at, "kv", minutes=30, buckets=30, now=now
+            )
+            self.assertEqual(history["metric"], "kv")
+            self.assertEqual(len(history["points"]), 30)
+            values = [
+                point["value"]
+                for point in history["points"]
+                if point["value"] is not None
+            ]
+            self.assertEqual(values, [10.0, 20.0, 30.0])
+            self.assertEqual(history["peak"], {"ts": now - 5, "value": 30.0})
+            self.assertEqual(history["latest"], {"ts": now - 5, "value": 30.0})
+            self.assertEqual(history["average"], 20.0)
+            self.assertEqual(history["sample_count"], 3)
+            expanded = db.load_model_throughput_history(
+                started_at, minutes=30, buckets=30, now=now
+            )
+            populated = [
+                point for point in expanded["points"] if point["running_requests"] is not None
+            ]
+            self.assertEqual(
+                [point["running_requests"] for point in populated],
+                [10.0, 20.0, 30.0],
+            )
+            old_process = db.load_model_metric_history(
+                "2026-11-20T07:00:00Z",
+                "kv",
+                minutes=30,
+                buckets=30,
+                now=now,
+            )
+            self.assertEqual(old_process["sample_count"], 0)
+            self.assertIsNone(old_process["peak"])
+            with self.assertRaises(ValueError):
+                db.load_model_metric_history(
+                    started_at, "unknown", minutes=30, buckets=30, now=now
+                )
+
+    def test_model_metrics_migrate_existing_database(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            connection = sqlite3.connect(path)
+            connection.execute(
+                """
+                CREATE TABLE model_throughput_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    process_started_at TEXT NOT NULL,
+                    engine TEXT NOT NULL,
+                    prefill_tokens_per_sec REAL,
+                    decode_tokens_per_sec REAL
+                )
+                """
+            )
+            connection.commit()
+            connection.close()
+            db = Database(path)
+            started_at = "2026-11-20T08:50:42Z"
+            now = 1_800_000_000
+            db.record_model_throughput(
+                started_at,
+                "vllm",
+                120.0,
+                30.0,
+                timestamp=now - 5,
+                metrics={
+                    "running_requests": 7,
+                    "queued_requests": 0,
+                    "pending_tokens": 1200,
+                    "full_token_usage_pct": 6.3,
+                    "accept_rate_pct": 97.1,
+                    "prefix_cache_hit_rate_pct": 98.0,
+                },
+            )
+            history = db.load_model_metric_history(
+                started_at, "accept", minutes=30, buckets=30, now=now
+            )
+            self.assertEqual(history["latest"]["value"], 97.1)
+            self.assertEqual(history["peak"]["value"], 97.1)
+
     def test_ssh_password_is_encrypted_and_never_returned(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -742,6 +844,11 @@ class DeploymentConfigTests(unittest.TestCase):
         self.assertIn('action === "metric-history-range"', frontend)
         self.assertIn('action === "metric-select-peak"', frontend)
         self.assertIn("metricHistorySelectionHtml", frontend)
+        self.assertIn('action === "open-model-kpi-history"', frontend)
+        self.assertIn('action === "model-history-range"', frontend)
+        self.assertIn('action === "model-select-peak"', frontend)
+        self.assertIn("modelKpiTrendDefinitions", frontend)
+        self.assertIn("modelKpiHistorySelectionHtml", frontend)
         self.assertIn("drawHistoryPeakMarker", frontend)
         self.assertIn("resolvedOptions().timeZone", frontend)
         self.assertNotIn('ui_timezone", "Asia/Shanghai"', frontend)
@@ -1310,10 +1417,77 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.6.11")
+        self.assertEqual(info["version"], "0.6.12")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)
+
+    def test_model_history_endpoint_returns_current_process_series(self) -> None:
+        self.login()
+        started_at = "2026-12-16T08:00:00Z"
+        now = int(time.time())
+        self.application.db.record_model_throughput(
+            started_at,
+            "vllm",
+            120.0,
+            35.0,
+            timestamp=now - 30,
+            metrics={
+                "running_requests": 4,
+                "queued_requests": 0,
+                "pending_tokens": 1024,
+                "full_token_usage_pct": 18.5,
+                "accept_rate_pct": 91.2,
+                "prefix_cache_hit_rate_pct": 77.0,
+            },
+        )
+        self.application.db.record_model_throughput(
+            started_at,
+            "vllm",
+            80.0,
+            20.0,
+            timestamp=now - 10,
+            metrics={
+                "running_requests": 2,
+                "queued_requests": 1,
+                "pending_tokens": 512,
+                "full_token_usage_pct": 22.5,
+                "accept_rate_pct": 88.0,
+                "prefix_cache_hit_rate_pct": 81.0,
+            },
+        )
+        overview = {
+            "throughput_history": {"process_started_at": started_at},
+            "container": {"started_at": started_at},
+            "inference": {},
+        }
+        with patch.object(
+            self.application.model_monitor, "overview", return_value=overview
+        ):
+            status, payload = self.request(
+                "/api/model/history?metric=prefill&minutes=30"
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["metric"], "prefill")
+            self.assertEqual(payload["process_started_at"], started_at)
+            self.assertEqual(payload["sample_count"], 2)
+            self.assertEqual(payload["peak"]["value"], 120.0)
+            self.assertEqual(payload["latest"]["value"], 80.0)
+            self.assertEqual(payload["average"], 100.0)
+            self.assertTrue(any(point["value"] is not None for point in payload["points"]))
+
+            status, payload = self.request(
+                "/api/model/history?metric=kv&minutes=30"
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["peak"]["value"], 22.5)
+            self.assertEqual(payload["latest"]["value"], 22.5)
+
+            status, error = self.request(
+                "/api/model/history?metric=unknown&minutes=30"
+            )
+            self.assertEqual(status, 400)
+            self.assertIn("不支持", error["error"])
 
     def test_model_key_management_is_read_only(self) -> None:
         self.login()

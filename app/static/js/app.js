@@ -79,6 +79,17 @@
     modelLogSearch: "",
     modelLogsLoading: false,
     modelLogsUpdatedAt: 0,
+    modelKpiHistoryMetric: "running",
+    modelKpiHistoryRange: 30,
+    modelKpiHistoryData: [],
+    modelKpiHistoryPeak: null,
+    modelKpiHistoryLatest: null,
+    modelKpiHistoryAverage: null,
+    modelKpiHistorySampleCount: 0,
+    modelKpiHistoryLoading: false,
+    modelKpiHistoryRequestId: 0,
+    modelKpiHistorySelectedTs: null,
+    modelKpiHistoryPeakSelected: false,
     repository: {
       settings: null,
       tasks: [],
@@ -985,6 +996,7 @@
           <li>指标来自容器进程参数、推理服务 <code>/metrics</code> 与运行日志解析。</li>
           <li><strong>启动时间</strong>取容器 StartedAt；累计请求 / token 为引擎启动后的计数。</li>
           <li><strong>节点健康</strong>为逐节点容器状态 + <code>/health</code> 探测结果。</li>
+          <li><strong>指标趋势</strong>为 8 项运行态 KPI 卡片底部的迷你曲线，点击可查看历史范围、原始采样最高峰值和具体采样点。</li>
         </ul>`,
     },
     "model-services": {
@@ -2546,9 +2558,11 @@
     cancelAnimationFrame(responsiveFrame);
     responsiveFrame = requestAnimationFrame(() => {
       drawAllMiniCharts();
+      drawModelKpiMiniCharts();
       drawModelThroughputCharts();
       drawNetworkDetailChart();
       drawMetricHistoryChart();
+      drawModelKpiHistoryChart();
       if (state.drawerNodeId) {
         const node = findNode(state.drawerNodeId);
         if (node) {
@@ -3241,6 +3255,266 @@
     ];
   }
 
+  const MODEL_KPI_HISTORY_CONFIG = {
+    running: {
+      label: "当前并发",
+      field: "running_requests",
+      color: "#67df91",
+      unit: "REQ",
+      digits: 0,
+      max: null,
+    },
+    queue: {
+      label: "请求队列",
+      field: "queued_requests",
+      color: "#f1b94c",
+      unit: "WAIT",
+      digits: 0,
+      max: null,
+    },
+    prefill: {
+      label: "Prefill 吞吐",
+      field: "prefill_tokens_per_sec",
+      color: "#70e1ed",
+      unit: "tok/s",
+      digits: 2,
+      max: null,
+    },
+    decode: {
+      label: "Decode 吞吐",
+      field: "decode_tokens_per_sec",
+      color: "#67df91",
+      unit: "tok/s",
+      digits: 2,
+      max: null,
+    },
+    pending: {
+      label: "待处理 Token",
+      field: "pending_tokens",
+      color: "#e59a62",
+      unit: "TOKENS",
+      digits: 0,
+      max: null,
+    },
+    kv: {
+      label: "KV / Token 占用",
+      field: "full_token_usage_pct",
+      color: "#7ab8ff",
+      unit: "%",
+      digits: 1,
+      max: 100,
+    },
+    accept: {
+      label: "投机接受率",
+      field: "accept_rate_pct",
+      color: "#b7a1ff",
+      unit: "%",
+      digits: 2,
+      max: 100,
+    },
+    cached: {
+      label: "Prefix 缓存命中",
+      field: "prefix_cache_hit_rate_pct",
+      color: "#55d4ee",
+      unit: "%",
+      digits: 1,
+      max: 100,
+    },
+  };
+
+  function modelKpiDisplayValue(metric, value) {
+    const config = MODEL_KPI_HISTORY_CONFIG[metric];
+    if (!config) return "—";
+    const number = Number(value);
+    if (!Number.isFinite(number)) return "—";
+    if (config.unit === "%") return `${formatNumber(number, config.digits)}%`;
+    if (config.unit === "tok/s") return `${formatNumber(number, config.digits)} tok/s`;
+    const digits = Number.isInteger(number) ? 0 : 1;
+    return `${formatNumber(number, digits)} ${config.unit}`;
+  }
+
+  function modelKpiTrendDefinitions(data) {
+    const inference = data.inference || {};
+    const sourcePoints = Array.isArray(data.throughput_history?.points)
+      ? data.throughput_history.points
+      : [];
+    return Object.entries(MODEL_KPI_HISTORY_CONFIG).map(([key, config]) => {
+      let points = sourcePoints.map((point) => {
+        const value = Number(point?.[config.field]);
+        return {
+          ts: Number(point?.ts) || 0,
+          value: Number.isFinite(value) ? Math.max(0, value) : null,
+        };
+      });
+      if (!points.some((point) => point.value != null)) {
+        const current = Number(inference[config.field]);
+        points = Number.isFinite(current)
+          ? [{ ts: Math.floor(Date.now() / 1000), value: Math.max(0, current) }]
+          : [];
+      }
+      const maximum =
+        config.max ||
+        Math.max(1, ...points.map((point) => point.value).filter((value) => value != null)) * 1.08;
+      return { key, ...config, points, maximum };
+    });
+  }
+
+  function drawModelKpiLine(canvas, item, options = {}) {
+    if (!canvas || !canvas.isConnected) return;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const width = rect.width;
+    const height = rect.height;
+    const targetWidth = Math.round(width * dpr);
+    const targetHeight = Math.round(height * dpr);
+    if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+    }
+    const context = canvas.getContext("2d");
+    context.setTransform(dpr, 0, 0, dpr, 0, 0);
+    context.clearRect(0, 0, width, height);
+    const grid = Boolean(options.grid);
+    const padding = options.padding ?? (grid ? 15 : 3);
+    const plotWidth = Math.max(1, width - padding * 2);
+    const plotHeight = Math.max(1, height - padding * 2);
+    const maximum = Math.max(1, Number(options.max ?? item.maximum) || 1);
+    if (grid) {
+      context.strokeStyle = "rgba(255,255,255,0.055)";
+      context.lineWidth = 1;
+      for (let index = 0; index <= 3; index += 1) {
+        const y = padding + (plotHeight * index) / 3;
+        context.beginPath();
+        context.moveTo(padding, Math.round(y) + 0.5);
+        context.lineTo(width - padding, Math.round(y) + 0.5);
+        context.stroke();
+      }
+    }
+    const points = Array.isArray(item.points) ? item.points : [];
+    const xFor = (index) =>
+      points.length <= 1
+        ? width / 2
+        : padding + (index / (points.length - 1)) * plotWidth;
+    const yFor = (value) =>
+      height - padding - (Math.min(maximum, Math.max(0, value)) / maximum) * plotHeight;
+
+    const drawSegment = (indexes) => {
+      if (!indexes.length) return;
+      const coordinates = indexes.map((index) => [
+        xFor(index),
+        yFor(points[index].value),
+      ]);
+      if (options.fill && coordinates.length > 1) {
+        const gradient = context.createLinearGradient(0, 0, 0, height);
+        gradient.addColorStop(0, `${item.color}2b`);
+        gradient.addColorStop(1, `${item.color}00`);
+        context.beginPath();
+        context.moveTo(coordinates[0][0], height - padding);
+        for (const [x, y] of coordinates) context.lineTo(x, y);
+        context.lineTo(coordinates.at(-1)[0], height - padding);
+        context.closePath();
+        context.fillStyle = gradient;
+        context.fill();
+      }
+      context.beginPath();
+      coordinates.forEach(([x, y], index) => {
+        if (index === 0) context.moveTo(x, y);
+        else context.lineTo(x, y);
+      });
+      context.strokeStyle = item.color;
+      context.lineWidth = options.width || 1.7;
+      context.lineJoin = "round";
+      context.lineCap = "round";
+      context.stroke();
+      if (coordinates.length === 1) {
+        context.beginPath();
+        context.arc(coordinates[0][0], coordinates[0][1], 2.3, 0, Math.PI * 2);
+        context.fillStyle = item.color;
+        context.fill();
+      }
+    };
+
+    let segment = [];
+    points.forEach((point, index) => {
+      if (point.value == null) {
+        if (segment.length) drawSegment(segment);
+        segment = [];
+        return;
+      }
+      segment.push(index);
+      if (index === points.length - 1) {
+        drawSegment(segment);
+        segment = [];
+      }
+    });
+    if (Number.isInteger(options.markerIndex)) {
+      const point = points[options.markerIndex];
+      if (point?.value != null) {
+        const x = xFor(options.markerIndex);
+        const y = yFor(point.value);
+        if (options.showMarkerLine !== false) {
+          context.save();
+          context.setLineDash([3, 3]);
+          context.strokeStyle = "rgba(255,255,255,0.28)";
+          context.lineWidth = 1;
+          context.beginPath();
+          context.moveTo(x, padding);
+          context.lineTo(x, height - padding);
+          context.stroke();
+          context.restore();
+        }
+        context.beginPath();
+        context.arc(x, y, 2.8, 0, Math.PI * 2);
+        context.fillStyle = item.color;
+        context.fill();
+      }
+    }
+  }
+
+  function drawModelKpiMiniCharts() {
+    if (state.view !== "model" || !state.modelOverview) return;
+    for (const item of modelKpiTrendDefinitions(state.modelOverview)) {
+      const card = $(`[data-model-kpi="${item.key}"]`);
+      if (!card) continue;
+      const button = $(".model-kpi-trend", card);
+      const canvas = $("[data-model-kpi-chart]", card);
+      const tooltip = $("[data-model-kpi-tooltip]", card);
+      if (!button || !canvas) continue;
+      const render = (markerIndex = null) =>
+        drawModelKpiLine(canvas, item, {
+          grid: false,
+          padding: 3,
+          fill: true,
+          width: 1.4,
+          markerIndex,
+          showMarkerLine: false,
+        });
+      render();
+      if (!tooltip) continue;
+      button.onmousemove = (event) => {
+        const bounds = canvas.getBoundingClientRect();
+        const ratio = Math.max(
+          0,
+          Math.min(1, (event.clientX - bounds.left) / Math.max(1, bounds.width)),
+        );
+        const index = Math.round(ratio * Math.max(0, item.points.length - 1));
+        const point = item.points[index];
+        if (!point) return;
+        render(point.value == null ? null : index);
+        tooltip.innerHTML = `
+          <strong>${escapeHtml(formatClock(point.ts))}</strong>
+          <span>${escapeHtml(item.label)} ${escapeHtml(modelKpiDisplayValue(item.key, point.value))}</span>
+        `;
+        tooltip.hidden = false;
+      };
+      button.onmouseleave = () => {
+        tooltip.hidden = true;
+        render();
+      };
+    }
+  }
+
   function modelThroughputChartDefinitions(data) {
     const inference = data.inference || {};
     const configuredMinutes = Math.max(
@@ -3433,7 +3707,396 @@
         tooltip.hidden = true;
         redraw();
       };
+      canvas.onclick = () => openModelKpiHistory(item.key);
     }
+  }
+
+  function modelKpiHistoryStatsHtml() {
+    const metric = state.modelKpiHistoryMetric;
+    const config = MODEL_KPI_HISTORY_CONFIG[metric] || MODEL_KPI_HISTORY_CONFIG.running;
+    const latest = state.modelKpiHistoryLatest;
+    const peak = state.modelKpiHistoryPeak;
+    const average = Number(state.modelKpiHistoryAverage);
+    const validPoints = Array.isArray(state.modelKpiHistoryData)
+      ? state.modelKpiHistoryData.filter((point) => point.value != null)
+      : [];
+    const fallbackLatest = latest || validPoints.at(-1) || null;
+    return `
+      <div><span>当前</span><strong>${fallbackLatest ? escapeHtml(modelKpiDisplayValue(metric, fallbackLatest.value)) : "—"}</strong></div>
+      <div><span>最高峰值</span><strong title="${peak ? `发生时间 ${escapeHtml(formatDateTime(peak.ts))}` : "当前时间范围内无峰值"}">${peak ? escapeHtml(modelKpiDisplayValue(metric, peak.value)) : "—"}</strong></div>
+      <div><span>区间均值</span><strong>${Number.isFinite(average) ? escapeHtml(modelKpiDisplayValue(metric, average)) : "—"}</strong></div>
+      <div><span>采样点</span><strong>${state.modelKpiHistoryLoading ? "读取中" : formatNumber(state.modelKpiHistorySampleCount, 0)}</strong></div>
+    `;
+  }
+
+  function modelKpiHistorySelectedPoint() {
+    const peak = state.modelKpiHistoryPeak;
+    if (state.modelKpiHistoryPeakSelected && peak) return peak;
+    const points = Array.isArray(state.modelKpiHistoryData)
+      ? state.modelKpiHistoryData.filter((point) => point.value != null)
+      : [];
+    const rawSelectedTs =
+      state.modelKpiHistorySelectedTs == null
+        ? Number.NaN
+        : Number(state.modelKpiHistorySelectedTs);
+    if (Number.isFinite(rawSelectedTs) && points.length) {
+      return points.reduce(
+        (nearest, item) =>
+          Math.abs(item.ts - rawSelectedTs) < Math.abs(nearest.ts - rawSelectedTs)
+            ? item
+            : nearest,
+        points[0],
+      );
+    }
+    return state.modelKpiHistoryLatest || points.at(-1) || null;
+  }
+
+  function modelKpiHistorySelectionHtml() {
+    const point = modelKpiHistorySelectedPoint();
+    if (!point) {
+      return `
+        <div class="network-selection-empty">
+          ${icon("chart-no-axes-combined")}
+          <span>当前时间范围内没有历史数据</span>
+        </div>
+      `;
+    }
+    const metric = state.modelKpiHistoryMetric;
+    const peakSelected = Boolean(state.modelKpiHistoryPeakSelected && state.modelKpiHistoryPeak);
+    const selectedTs =
+      state.modelKpiHistorySelectedTs == null
+        ? Number.NaN
+        : Number(state.modelKpiHistorySelectedTs);
+    return `
+      <div class="network-selection-head metric-selection-head">
+        <div>
+          <span>${peakSelected ? "最高峰值时刻" : Number.isFinite(selectedTs) ? "选中采样点" : "最新采样点"}</span>
+          <strong>${escapeHtml(formatDateTime(point.ts))}</strong>
+        </div>
+        ${peakSelected ? `<span class="network-selection-badge">${icon("zap")} 峰值采样</span>` : ""}
+        <div class="network-selection-values">
+          <span>${escapeHtml(MODEL_KPI_HISTORY_CONFIG[metric]?.label || "指标")} <strong>${escapeHtml(modelKpiDisplayValue(metric, point.value))}</strong></span>
+        </div>
+      </div>
+    `;
+  }
+
+  function modelKpiHistoryModalHtml() {
+    const metric = state.modelKpiHistoryMetric;
+    const config = MODEL_KPI_HISTORY_CONFIG[metric] || MODEL_KPI_HISTORY_CONFIG.running;
+    const points = Array.isArray(state.modelKpiHistoryData)
+      ? state.modelKpiHistoryData
+      : [];
+    const peak = state.modelKpiHistoryPeak;
+    const ranges = configuredHistoryRanges();
+    return `
+      <div class="modal wide network-history-modal metric-history-modal model-kpi-history-modal">
+        <div class="modal-head">
+          <div>
+            <h3>${escapeHtml(config.label)}趋势</h3>
+            <span class="network-history-subtitle">当前模型进程 · ${escapeHtml(formatHistoryRange(state.modelKpiHistoryRange))}</span>
+          </div>
+          <button class="icon-button subtle" data-action="close-modal" title="关闭" aria-label="关闭">${icon("x")}</button>
+        </div>
+        <div class="modal-body">
+          <div class="network-history-toolbar">
+            <div class="history-range-group network-history-ranges" aria-label="${escapeHtml(config.label)}历史时间范围">
+              ${ranges.map((minutes) => `
+                <button class="${Number(state.modelKpiHistoryRange) === Number(minutes) ? "active" : ""}" data-action="model-history-range" data-minutes="${minutes}">
+                  ${Number(minutes) < 60 ? `${minutes} 分钟` : formatHistoryRange(minutes)}
+                </button>
+              `).join("")}
+            </div>
+            <div class="network-history-legend metric-history-legend">
+              <span class="metric" style="color:${config.color}">${escapeHtml(config.label)}</span>
+            </div>
+          </div>
+          <div class="network-history-stats">
+            ${modelKpiHistoryStatsHtml()}
+          </div>
+          ${peak ? `<button class="network-peak-meta model-peak-meta" data-action="model-select-peak" title="查看最高峰值对应的采样点">${icon("zap")}<span>原始采样最高值 · ${escapeHtml(formatDateTime(peak.ts))}</span><strong>定位峰值</strong></button>` : ""}
+          <div class="network-history-chart-wrap">
+            <canvas class="network-history-chart metric-history-chart" data-model-history-chart aria-label="${escapeHtml(config.label)}历史趋势"></canvas>
+            <div class="network-history-tooltip" data-model-history-tooltip hidden></div>
+            ${!state.modelKpiHistoryLoading && !points.some((point) => point.value != null) ? '<div class="chart-empty">当前时间范围内没有历史数据</div>' : ""}
+          </div>
+          <div id="modelHistorySelection" class="network-history-selection metric-history-selection">
+            ${state.modelKpiHistoryLoading && !points.length ? '<div class="network-selection-loading">正在读取历史数据</div>' : modelKpiHistorySelectionHtml()}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function patchModelKpiHistoryModal() {
+    const modal = $(".model-kpi-history-modal");
+    if (!modal) return false;
+    const metric = state.modelKpiHistoryMetric;
+    const config = MODEL_KPI_HISTORY_CONFIG[metric] || MODEL_KPI_HISTORY_CONFIG.running;
+    const points = Array.isArray(state.modelKpiHistoryData)
+      ? state.modelKpiHistoryData
+      : [];
+    const peak = state.modelKpiHistoryPeak;
+    const title = $(".modal-head h3", modal);
+    if (title) title.textContent = `${config.label}趋势`;
+    const subtitle = $(".network-history-subtitle", modal);
+    if (subtitle) {
+      subtitle.textContent = `当前模型进程 · ${formatHistoryRange(state.modelKpiHistoryRange)}`;
+    }
+    const ranges = $(".network-history-ranges", modal);
+    if (ranges) {
+      ranges.innerHTML = configuredHistoryRanges().map((minutes) => `
+        <button class="${Number(state.modelKpiHistoryRange) === Number(minutes) ? "active" : ""}" data-action="model-history-range" data-minutes="${minutes}">
+          ${Number(minutes) < 60 ? `${minutes} 分钟` : formatHistoryRange(minutes)}
+        </button>
+      `).join("");
+    }
+    const legend = $(".metric-history-legend .metric", modal);
+    if (legend) {
+      legend.textContent = config.label;
+      legend.style.color = config.color;
+    }
+    const stats = $(".network-history-stats", modal);
+    if (stats) stats.innerHTML = modelKpiHistoryStatsHtml();
+    $(".model-peak-meta", modal)?.remove();
+    if (peak && stats) {
+      stats.insertAdjacentHTML(
+        "afterend",
+        `<button class="network-peak-meta model-peak-meta" data-action="model-select-peak" title="查看最高峰值对应的采样点">${icon("zap")}<span>原始采样最高值 · ${escapeHtml(formatDateTime(peak.ts))}</span><strong>定位峰值</strong></button>`,
+      );
+    }
+    const selection = $("#modelHistorySelection", modal);
+    if (selection) {
+      selection.innerHTML = state.modelKpiHistoryLoading && !points.length
+        ? '<div class="network-selection-loading">正在读取历史数据</div>'
+        : modelKpiHistorySelectionHtml();
+      refreshIcons(selection);
+    }
+    const chartWrap = $(".network-history-chart-wrap", modal);
+    if (chartWrap) {
+      const empty = $(".chart-empty", chartWrap);
+      const hasData = points.some((point) => point.value != null);
+      if (!state.modelKpiHistoryLoading && !hasData) {
+        if (!empty) {
+          chartWrap.insertAdjacentHTML(
+            "beforeend",
+            '<div class="chart-empty">当前时间范围内没有历史数据</div>',
+          );
+        }
+      } else {
+        empty?.remove();
+      }
+    }
+    modal.classList.toggle("is-loading", state.modelKpiHistoryLoading);
+    refreshIcons(modal);
+    return true;
+  }
+
+  function renderModelKpiHistoryModal() {
+    if (!patchModelKpiHistoryModal()) openModal(modelKpiHistoryModalHtml());
+    requestAnimationFrame(drawModelKpiHistoryChart);
+  }
+
+  function drawModelKpiHistoryChart() {
+    const canvas = $("canvas[data-model-history-chart]");
+    if (!canvas) return;
+    const metric = state.modelKpiHistoryMetric;
+    const config = MODEL_KPI_HISTORY_CONFIG[metric] || MODEL_KPI_HISTORY_CONFIG.running;
+    const points = Array.isArray(state.modelKpiHistoryData)
+      ? state.modelKpiHistoryData
+      : [];
+    const peak = state.modelKpiHistoryPeak;
+    const validPoints = points.filter((point) => point.value != null);
+    const maximum =
+      config.max ||
+      Math.max(
+        1,
+        ...validPoints.map((point) => Number(point.value) || 0),
+        Number(peak?.value) || 0,
+      ) * 1.15;
+    let selectedIndex = null;
+    const rawSelectedTs =
+      state.modelKpiHistorySelectedTs == null
+        ? Number.NaN
+        : Number(state.modelKpiHistorySelectedTs);
+    if (
+      !state.modelKpiHistoryPeakSelected &&
+      Number.isFinite(rawSelectedTs) &&
+      validPoints.length
+    ) {
+      const validIndexes = points
+        .map((point, index) => (point.value != null ? index : -1))
+        .filter((index) => index >= 0);
+      selectedIndex = validIndexes.reduce(
+        (nearest, index) =>
+          Math.abs(points[index].ts - rawSelectedTs) <
+          Math.abs(points[nearest].ts - rawSelectedTs)
+            ? index
+            : nearest,
+        validIndexes[0],
+      );
+    }
+    const render = (markerIndex = selectedIndex) => {
+      drawModelKpiLine(
+        canvas,
+        { ...config, key: metric, points, maximum },
+        {
+          grid: true,
+          padding: 15,
+          fill: true,
+          width: 2,
+          max: maximum,
+          markerIndex,
+        },
+      );
+      if (peak && Number.isFinite(Number(peak.value))) {
+        drawHistoryPeakMarker(
+          canvas,
+          points,
+          peak,
+          maximum,
+          Number(peak.value),
+          `PEAK ${modelKpiDisplayValue(metric, peak.value)}`,
+        );
+      }
+    };
+    render();
+    const tooltip = $("[data-model-history-tooltip]");
+    if (!points.length || !tooltip) return;
+    canvas.onpointermove = (event) => {
+      const bounds = canvas.getBoundingClientRect();
+      const ratio = Math.max(
+        0,
+        Math.min(1, (event.clientX - bounds.left) / Math.max(1, bounds.width)),
+      );
+      const index = Math.round(ratio * (points.length - 1));
+      const point = points[index];
+      const peakX = networkPeakCanvasX(points, peak, bounds.width);
+      const nearPeak = peak && Math.abs(event.clientX - bounds.left - peakX) <= 14;
+      render(nearPeak ? null : index);
+      tooltip.innerHTML = `
+        <strong>${escapeHtml(formatDateTime(nearPeak ? peak.ts : point.ts))}</strong>
+        <span>${nearPeak ? "最高峰值" : escapeHtml(config.label)} ${escapeHtml(modelKpiDisplayValue(metric, nearPeak ? peak.value : point.value))}</span>
+      `;
+      tooltip.style.left = `${Math.min(bounds.width - 168, Math.max(8, event.clientX - bounds.left + 12))}px`;
+      tooltip.style.top = `${Math.max(8, event.clientY - bounds.top - 58)}px`;
+      tooltip.hidden = false;
+    };
+    canvas.onpointerleave = () => {
+      tooltip.hidden = true;
+      render();
+    };
+    canvas.onclick = (event) => {
+      const bounds = canvas.getBoundingClientRect();
+      const ratio = Math.max(
+        0,
+        Math.min(1, (event.clientX - bounds.left) / Math.max(1, bounds.width)),
+      );
+      const index = Math.round(ratio * (points.length - 1));
+      const point = points[index];
+      const peakX = networkPeakCanvasX(points, peak, bounds.width);
+      const nearPeak = peak && Math.abs(event.clientX - bounds.left - peakX) <= 14;
+      if (nearPeak) {
+        state.modelKpiHistoryPeakSelected = true;
+        state.modelKpiHistorySelectedTs = peak.ts;
+      } else if (point?.value != null) {
+        state.modelKpiHistoryPeakSelected = false;
+        state.modelKpiHistorySelectedTs = point.ts;
+      } else {
+        return;
+      }
+      const selection = $("#modelHistorySelection");
+      if (selection) {
+        selection.innerHTML = modelKpiHistorySelectionHtml();
+        refreshIcons(selection);
+      }
+      drawModelKpiHistoryChart();
+    };
+  }
+
+  function selectModelKpiPeak() {
+    const peak = state.modelKpiHistoryPeak;
+    if (!peak) return;
+    state.modelKpiHistoryPeakSelected = true;
+    state.modelKpiHistorySelectedTs = peak.ts;
+    const selection = $("#modelHistorySelection");
+    if (selection) {
+      selection.innerHTML = modelKpiHistorySelectionHtml();
+      refreshIcons(selection);
+    }
+    drawModelKpiHistoryChart();
+  }
+
+  async function loadModelKpiHistory(metric, minutes) {
+    if (!MODEL_KPI_HISTORY_CONFIG[metric]) return;
+    const selected = Number(minutes) || Number(settingValue("ui_history_minutes", 30));
+    const requestId = ++state.modelKpiHistoryRequestId;
+    const existingModal = Boolean($(".model-kpi-history-modal"));
+    const sameMetric = existingModal && state.modelKpiHistoryMetric === metric;
+    const previous = sameMetric
+      ? {
+          range: state.modelKpiHistoryRange,
+          data: state.modelKpiHistoryData,
+          peak: state.modelKpiHistoryPeak,
+          latest: state.modelKpiHistoryLatest,
+          average: state.modelKpiHistoryAverage,
+          sampleCount: state.modelKpiHistorySampleCount,
+        }
+      : null;
+    state.modelKpiHistoryMetric = metric;
+    state.modelKpiHistoryRange = selected;
+    if (!sameMetric) {
+      state.modelKpiHistoryData = [];
+      state.modelKpiHistoryPeak = null;
+      state.modelKpiHistoryLatest = null;
+      state.modelKpiHistoryAverage = null;
+      state.modelKpiHistorySampleCount = 0;
+    }
+    state.modelKpiHistorySelectedTs = null;
+    state.modelKpiHistoryPeakSelected = false;
+    state.modelKpiHistoryLoading = true;
+    renderModelKpiHistoryModal();
+    try {
+      const payload = await api(
+        `/api/model/history?metric=${encodeURIComponent(metric)}&minutes=${encodeURIComponent(selected)}`,
+      );
+      if (requestId === state.modelKpiHistoryRequestId) {
+        state.modelKpiHistoryData = Array.isArray(payload.points) ? payload.points : [];
+        state.modelKpiHistoryPeak = payload.peak || null;
+        state.modelKpiHistoryLatest = payload.latest || null;
+        state.modelKpiHistoryAverage =
+          payload.average == null ? null : Number(payload.average);
+        state.modelKpiHistorySampleCount = Number(payload.sample_count) || 0;
+      }
+    } catch (error) {
+      if (requestId === state.modelKpiHistoryRequestId) {
+        if (previous) {
+          state.modelKpiHistoryRange = previous.range;
+          state.modelKpiHistoryData = previous.data;
+          state.modelKpiHistoryPeak = previous.peak;
+          state.modelKpiHistoryLatest = previous.latest;
+          state.modelKpiHistoryAverage = previous.average;
+          state.modelKpiHistorySampleCount = previous.sampleCount;
+        } else {
+          state.modelKpiHistoryData = [];
+          state.modelKpiHistoryPeak = null;
+          state.modelKpiHistoryLatest = null;
+          state.modelKpiHistoryAverage = null;
+          state.modelKpiHistorySampleCount = 0;
+        }
+        showToast(error.message, "error");
+      }
+    } finally {
+      if (requestId === state.modelKpiHistoryRequestId) {
+        state.modelKpiHistoryLoading = false;
+        if ($(".model-kpi-history-modal")) renderModelKpiHistoryModal();
+      }
+    }
+  }
+
+  function openModelKpiHistory(metric) {
+    if (!MODEL_KPI_HISTORY_CONFIG[metric]) return;
+    loadModelKpiHistory(metric, Number(settingValue("ui_history_minutes", 30)));
   }
 
   function modelFieldDefinitions(data) {
@@ -4871,6 +5534,12 @@
         <span>${escapeHtml(kpi.label)}</span>
         <strong><b data-kpi-value>${escapeHtml(kpi.value)}</b> <em>${escapeHtml(kpi.unit)}</em></strong>
         <small data-kpi-detail>${escapeHtml(kpi.detail)}</small>
+        <div class="model-kpi-trend-wrap">
+          <button class="model-kpi-trend" type="button" data-action="open-model-kpi-history" data-metric="${kpi.key}" title="查看${escapeHtml(kpi.label)}历史趋势" aria-label="查看${escapeHtml(kpi.label)}历史趋势">
+            <canvas data-model-kpi-chart="${kpi.key}" aria-hidden="true"></canvas>
+          </button>
+          <div class="model-kpi-tooltip" data-model-kpi-tooltip hidden></div>
+        </div>
       </div>
     `).join("");
     $("#content").innerHTML = `
@@ -4979,7 +5648,10 @@
     `;
     renderModelLogs();
     refreshIcons($("#content"));
-    requestAnimationFrame(drawModelThroughputCharts);
+    requestAnimationFrame(() => {
+      drawModelKpiMiniCharts();
+      drawModelThroughputCharts();
+    });
   }
 
   function patchModel() {
@@ -5030,6 +5702,7 @@
       }
     }
     drawModelThroughputCharts();
+    drawModelKpiMiniCharts();
   }
 
   function repositoryTaskStatus(task) {
@@ -6839,6 +7512,15 @@
           selectNetworkPeak();
         } else if (action === "metric-select-peak") {
           selectMetricPeak();
+        } else if (action === "open-model-kpi-history") {
+          openModelKpiHistory(actionElement.dataset.metric);
+        } else if (action === "model-history-range") {
+          await loadModelKpiHistory(
+            state.modelKpiHistoryMetric,
+            Number(actionElement.dataset.minutes),
+          );
+        } else if (action === "model-select-peak") {
+          selectModelKpiPeak();
         } else if (action === "scan-network" || action === "scan-network-inline") {
           await openScanModal();
         } else if (action === "refresh-discovery") {
