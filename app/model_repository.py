@@ -55,6 +55,7 @@ REMOTE_SCAN_SCRIPT = r"""
 import base64
 import json
 import os
+import re
 import shutil
 import sys
 
@@ -67,6 +68,39 @@ markers = (
     "tokenizer.json",
     "tokenizer_config.json",
 )
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            value = json.load(handle)
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def config_value(config, keys):
+    containers = [config]
+    for nested in (
+        "text_config",
+        "llm_config",
+        "language_config",
+        "transformer_config",
+        "vision_config",
+    ):
+        value = config.get(nested)
+        if isinstance(value, dict):
+            containers.append(value)
+    for container in containers:
+        for key in keys:
+            value = container.get(key)
+            if isinstance(value, list):
+                value = value[0] if value else None
+            if value not in (None, ""):
+                return value
+    return None
+
+
 for root in roots:
     if not root:
         continue
@@ -120,11 +154,20 @@ for root in roots:
             continue
         size = 0
         file_count = 0
+        latest_mtime = 0
+        incomplete_count = 0
+        incomplete_bytes = 0
         for item_root, _, item_files in os.walk(current):
             for name in item_files:
                 try:
-                    size += os.path.getsize(os.path.join(item_root, name))
+                    full_path = os.path.join(item_root, name)
+                    stat = os.stat(full_path)
+                    size += stat.st_size
                     file_count += 1
+                    latest_mtime = max(latest_mtime, int(stat.st_mtime))
+                    if name.lower().endswith((".incomplete", ".part", ".tmp", ".download")):
+                        incomplete_count += 1
+                        incomplete_bytes += stat.st_size
                 except OSError:
                     pass
         tags = []
@@ -143,6 +186,99 @@ for root in roots:
                 tags.append("nvfp4")
             if "exl3" in name:
                 tags.append("exl3")
+        config = {}
+        for config_name in ("config.json", "model_index.json"):
+            loaded = read_json(os.path.join(current, config_name))
+            if loaded:
+                config = loaded
+                break
+        architecture = config_value(config, ("architectures",))
+        if isinstance(architecture, list):
+            architecture = architecture[0] if architecture else ""
+        if not architecture:
+            architecture = config_value(config, ("model_type", "_class_name")) or ""
+        context_value = config_value(
+            config,
+            (
+                "max_position_embeddings",
+                "max_sequence_length",
+                "context_length",
+                "seq_length",
+                "n_positions",
+            ),
+        )
+        try:
+            context_length = int(context_value) if context_value is not None else 0
+        except (TypeError, ValueError):
+            context_length = 0
+        quant_config = config.get("quantization_config")
+        if not isinstance(quant_config, dict):
+            quant_config = {}
+        quant_method = str(
+            quant_config.get("quant_method")
+            or quant_config.get("method")
+            or ""
+        )
+        dtype = str(config_value(config, ("torch_dtype", "dtype")) or "")
+        search_text = " ".join(
+            [os.path.basename(current).lower(), quant_method.lower(), dtype.lower()]
+            + sorted(lower_names)
+        )
+        precision = ""
+        for needle, label in (
+            ("nvfp4", "NVFP4"),
+            ("fp8", "FP8"),
+            ("awq", "AWQ"),
+            ("gptq", "GPTQ"),
+            ("int4", "INT4"),
+            ("int8", "INT8"),
+            ("bfloat16", "BF16"),
+            ("bf16", "BF16"),
+            ("float16", "FP16"),
+            ("fp16", "FP16"),
+            ("float32", "FP32"),
+            ("fp32", "FP32"),
+        ):
+            if needle in search_text:
+                precision = label
+                break
+        missing_files = 0
+        index_path = os.path.join(current, "model.safetensors.index.json")
+        if os.path.isfile(index_path):
+            index_data = read_json(index_path)
+            weight_map = index_data.get("weight_map")
+            if isinstance(weight_map, dict):
+                expected = {
+                    value
+                    for value in weight_map.values()
+                    if isinstance(value, str) and value
+                }
+                missing_files = sum(
+                    1
+                    for relative_path in expected
+                    if not os.path.isfile(os.path.join(current, relative_path))
+                )
+        if missing_files == 0:
+            pattern_totals = {}
+            pattern_present = {}
+            for name in names:
+                lower_name = name.lower()
+                if lower_name.endswith((".incomplete", ".part", ".tmp", ".download")):
+                    continue
+                match = re.match(
+                    r"^(.+)-(\d+)-of-(\d+)(\.[^.]+)$",
+                    name,
+                    re.IGNORECASE,
+                )
+                if not match:
+                    continue
+                prefix, number, total, suffix = match.groups()
+                key = (prefix, int(total), suffix.lower())
+                pattern_totals[key] = max(pattern_totals.get(key, 0), int(total))
+                pattern_present.setdefault(key, set()).add(int(number))
+            for key, total in pattern_totals.items():
+                present = pattern_present.get(key, set())
+                missing_files += max(0, total - len(present))
         result["models"].append({
             "name": os.path.basename(current),
             "path": current,
@@ -150,6 +286,14 @@ for root in roots:
             "file_count": file_count,
             "files": sorted(lower_names)[:80],
             "tags": sorted(set(tags)),
+            "architecture": str(architecture or ""),
+            "precision": precision,
+            "context_length": context_length,
+            "complete": missing_files == 0 and incomplete_count == 0,
+            "missing_files": missing_files,
+            "incomplete_files": incomplete_count,
+            "incomplete_bytes": incomplete_bytes,
+            "updated_at": latest_mtime,
         })
         dirs[:] = []
 print(json.dumps(result, ensure_ascii=False))

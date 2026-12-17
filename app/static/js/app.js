@@ -5961,6 +5961,57 @@
     const sourceMeta = model.local
       ? `本地扫描${scannedAt ? ` · ${formatDateTime(scannedAt)}` : ""}`
       : model.source_label || "";
+    const precision =
+      model.precision ||
+      (() => {
+        const found = (model.tags || []).find((tag) =>
+          ["nvfp4", "fp8", "awq", "gptq", "exl3", "int4", "int8"].includes(
+            String(tag).toLowerCase(),
+          ),
+        );
+        return found ? String(found).toUpperCase() : "—";
+      })();
+    const contextValue = Number(model.context_length);
+    let contextLabel = "—";
+    if (Number.isFinite(contextValue) && contextValue > 0) {
+      if (contextValue >= 1024) {
+        const thousands = contextValue / 1024;
+        const digits = Math.abs(thousands - Math.round(thousands)) < 0.05 ? 0 : 1;
+        contextLabel = `${formatNumber(thousands, digits)}K`;
+      } else {
+        contextLabel = formatNumber(contextValue, 0);
+      }
+    }
+    const integrityKnown = typeof model.complete === "boolean";
+    const integrityLabel = !integrityKnown
+      ? "未检查"
+      : model.complete
+        ? "完整"
+        : "异常";
+    const integrityClass = !integrityKnown
+      ? "spec-muted"
+      : model.complete
+        ? "spec-ok"
+        : "spec-danger";
+    const missingFiles = Number(model.missing_files || 0);
+    const incompleteFiles = Number(model.incomplete_files || 0);
+    const incompleteBytes = Number(model.incomplete_bytes || 0);
+    const integrityParts = [];
+    if (missingFiles > 0) integrityParts.push(`缺少 ${missingFiles} 个分片`);
+    if (incompleteFiles > 0) {
+      integrityParts.push(
+        `${incompleteFiles} 个未完成文件${incompleteBytes ? `（${formatBytes(incompleteBytes)}）` : ""}`,
+      );
+    }
+    const integrityWarning =
+      model.complete === false
+        ? `
+          <div class="repository-card-integrity">
+            ${icon("triangle-alert")}
+            <span><strong>完整性异常</strong>${integrityParts.length ? ` · ${escapeHtml(integrityParts.join(" · "))}` : " · 文件不完整"}</span>
+          </div>
+        `
+        : "";
     const action = model.local
       ? `
         <button class="button ghost compact" data-action="repository-local-detail" data-path="${escapeHtml(model.path || "")}" data-host="${escapeHtml(model.host || "")}" title="查看权重路径">${icon("folder-search")}</button>
@@ -6014,8 +6065,12 @@
         <div class="repository-card-specs">
           <div><span>文件</span><strong>${model.file_count != null ? formatNumber(model.file_count, 0) : "—"}</strong></div>
           <div><span>大小</span><strong>${model.size ? formatBytes(model.size) : "—"}</strong></div>
-          <div><span>许可</span><strong>${escapeHtml(model.license || "—")}</strong></div>
+          <div><span>完整性</span><strong class="${integrityClass}">${integrityLabel}</strong></div>
+          <div><span>架构</span><strong title="${escapeHtml(model.architecture || "")}">${escapeHtml(model.architecture || "—")}</strong></div>
+          <div><span>精度</span><strong>${escapeHtml(precision)}</strong></div>
+          <div><span>上下文</span><strong>${escapeHtml(contextLabel)}</strong></div>
         </div>
+        ${integrityWarning}
         <div class="repository-card-foot">
           <div><span title="${escapeHtml(sourceTitle)}">${escapeHtml(sourceTitle)}</span><small>${escapeHtml(sourceMeta)}</small></div>
           <div class="repository-card-actions">${activeTask ? "" : action}</div>
@@ -6457,6 +6512,87 @@
     }
   }
 
+  function repositoryStorageForDownload(path, host) {
+    const settings = state.repository.settings || {};
+    const knownHost = String(
+      state.repository.storageHost ||
+        state.repository.scanHost ||
+        settings.default_host ||
+        "",
+    ).trim();
+    const targetHost = String(host || settings.default_host || knownHost || "").trim();
+    if (
+      knownHost &&
+      targetHost &&
+      targetHost !== knownHost &&
+      targetHost !== String(settings.default_host || "").trim()
+    ) {
+      return null;
+    }
+    const normalizedPath =
+      String(path || settings.default_path || "/models").replace(/\/+$/, "") || "/";
+    return (
+      repositoryStorageEntries(state.repository)
+        .filter((item) => {
+          const root = String(item.root || "").replace(/\/+$/, "") || "/";
+          return normalizedPath === root || normalizedPath.startsWith(`${root}/`);
+        })
+        .sort((left, right) => String(right.root).length - String(left.root).length)[0] ||
+      null
+    );
+  }
+
+  function updateRepositoryDownloadEstimate() {
+    const box = $("#repositoryDownloadEstimate");
+    if (!box) return;
+    const size = Math.max(0, Number(box.dataset.size || 0));
+    const settings = state.repository.settings || {};
+    const host = String(
+      $("#repositoryDownloadHost")?.value || settings.default_host || "",
+    ).trim();
+    const path = String(
+      $("#repositoryDownloadPath")?.value || settings.default_path || "/models",
+    ).trim();
+    if (!(size > 0)) {
+      box.className = "repository-download-estimate";
+      box.innerHTML = `<span>模型大小未知，暂无法估算下载后占用。</span>`;
+      return;
+    }
+    const entry = repositoryStorageForDownload(path, host);
+    if (!entry) {
+      box.className = "repository-download-estimate";
+      box.innerHTML = `<span>目标节点 ${escapeHtml(host || "HEAD")} 暂无实时容量数据；扫描该节点后显示下载后预计占用。</span>`;
+      return;
+    }
+    const total = Math.max(0, Number(entry.total) || 0);
+    const used = Math.max(0, Number(entry.used) || 0);
+    const free = Math.max(0, Number(entry.free) || 0);
+    const capacity = used + free;
+    const currentPercent = capacity > 0 ? (used / capacity) * 100 : 0;
+    const afterUsed = used + size;
+    const afterFree = free - size;
+    const afterPercent = capacity > 0 ? Math.min(100, (afterUsed / capacity) * 100) : 0;
+    const shortage = Math.max(0, size - free);
+    const tone = shortage > 0 ? "danger" : afterPercent >= 90 ? "warning" : "ok";
+    box.className = `repository-download-estimate ${tone}`;
+    box.innerHTML = `
+      <div class="repository-download-estimate-head">
+        <span>下载后预计占用</span>
+        <strong>${currentPercent.toFixed(1)}% → ${afterPercent.toFixed(1)}%</strong>
+      </div>
+      <div class="repository-download-estimate-bar">
+        <i style="width:${Math.max(afterPercent, afterPercent > 0 ? 1 : 0)}%"></i>
+      </div>
+      <div class="repository-download-estimate-meta">
+        <span>下载 <strong>${formatBytes(size)}</strong></span>
+        <span>已用 <strong>${formatBytes(used)} → ${formatBytes(afterUsed)}</strong></span>
+        <span>可用 <strong>${formatBytes(Math.max(0, afterFree))}</strong></span>
+        ${shortage > 0 ? `<span class="danger">空间不足，还差 <strong>${formatBytes(shortage)}</strong></span>` : ""}
+        <span>总量 <strong>${formatBytes(total)}</strong></span>
+      </div>
+    `;
+  }
+
   function openRepositoryDownload(model) {
     const settings = state.repository.settings || {};
     const nodes = state.dashboard?.nodes || [];
@@ -6473,6 +6609,9 @@
             <span>${escapeHtml(model.repo_id || "")} · ${model.size ? formatBytes(model.size) : "大小未知"}</span>
             <div class="repository-tags">${(model.tags || []).slice(0, 12).map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}</div>
           </div>
+          <div class="repository-download-estimate" id="repositoryDownloadEstimate" data-size="${Number(model.size) || 0}">
+            <span>正在计算下载后预计占用…</span>
+          </div>
           <div class="form-grid">
             <label class="field"><span>目标节点 IP</span><input class="text-input" id="repositoryDownloadHost" value="${escapeHtml(settings.default_host || nodes[0]?.host || "")}" placeholder="留空使用 HEAD"></label>
             <label class="field"><span>SSH 端口</span><input class="text-input" id="repositoryDownloadPort" type="number" value="${escapeHtml(settings.default_port || 22)}"></label>
@@ -6488,6 +6627,7 @@
         <div class="modal-foot"><button class="button secondary" data-action="close-modal">取消</button><button class="button primary-button" data-action="repository-start-download">${icon("download")}<span>开始下载</span></button></div>
       </div>
     `);
+    requestAnimationFrame(updateRepositoryDownloadEstimate);
   }
 
   async function startRepositoryDownload() {
@@ -7909,6 +8049,10 @@
         state.modelRank = target.value;
         state.modelLogs = [];
         loadModelLogs();
+      } else if (
+        ["repositoryDownloadHost", "repositoryDownloadPath"].includes(target.id)
+      ) {
+        updateRepositoryDownloadEstimate();
       } else if (target.id === "repositoryVisibility") {
         state.repository.visibility = target.value;
         renderRepository();
@@ -7951,6 +8095,10 @@
           input.focus();
           input.setSelectionRange(position, position);
         }
+      } else if (
+        ["repositoryDownloadHost", "repositoryDownloadPath"].includes(event.target.id)
+      ) {
+        updateRepositoryDownloadEstimate();
       }
     });
 

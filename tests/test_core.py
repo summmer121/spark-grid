@@ -513,6 +513,34 @@ class ModelRepositoryTests(unittest.TestCase):
             root = Path(directory) / "models"
             root.mkdir()
             missing = Path(directory) / "missing"
+            model_dir = root / "demo"
+            model_dir.mkdir()
+            (model_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "architectures": ["DemoForCausalLM"],
+                        "torch_dtype": "bfloat16",
+                        "max_position_embeddings": 131072,
+                        "quantization_config": {"quant_method": "fp8"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (model_dir / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "weight_map": {
+                            "layer.a": "model-00001-of-00002.safetensors",
+                            "layer.b": "model-00002-of-00002.safetensors",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (model_dir / "model-00001-of-00002.safetensors").write_bytes(b"ok")
+            (model_dir / "model-00002-of-00002.safetensors.incomplete").write_bytes(
+                b"partial"
+            )
             payload = base64.b64encode(
                 json.dumps({"roots": [str(root), str(missing)]}).encode()
             ).decode()
@@ -528,6 +556,15 @@ class ModelRepositoryTests(unittest.TestCase):
             self.assertGreater(storage[str(root)]["total"], 0)
             self.assertFalse(storage[str(missing)]["exists"])
             self.assertEqual(storage[str(missing)]["total"], 0)
+            models = {item["name"]: item for item in result["models"]}
+            demo = models["demo"]
+            self.assertEqual(demo["architecture"], "DemoForCausalLM")
+            self.assertEqual(demo["precision"], "FP8")
+            self.assertEqual(demo["context_length"], 131072)
+            self.assertFalse(demo["complete"])
+            self.assertEqual(demo["missing_files"], 1)
+            self.assertEqual(demo["incomplete_files"], 1)
+            self.assertGreater(demo["incomplete_bytes"], 0)
             storage_completed = subprocess.run(
                 [sys.executable, "-c", REMOTE_STORAGE_SCRIPT, payload],
                 capture_output=True,
@@ -893,6 +930,11 @@ class DeploymentConfigTests(unittest.TestCase):
         self.assertIn("refreshRepositoryStorage", frontend)
         self.assertIn("localScan.storage", frontend)
         self.assertIn("repository-storage-inline-item", frontend)
+        self.assertIn("updateRepositoryDownloadEstimate", frontend)
+        self.assertIn("repository-download-estimate", frontend)
+        self.assertIn("repository-card-integrity", frontend)
+        self.assertIn("完整性异常", frontend)
+        self.assertIn("下载后预计占用", frontend)
         self.assertIn("drawHistoryPeakMarker", frontend)
         self.assertIn("resolvedOptions().timeZone", frontend)
         self.assertNotIn('ui_timezone", "Asia/Shanghai"', frontend)
@@ -1461,7 +1503,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.6.14")
+        self.assertEqual(info["version"], "0.6.15")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)

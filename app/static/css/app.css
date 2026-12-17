@@ -6697,6 +6697,92 @@ svg {
   font: 8px/1.4 Consolas, monospace;
 }
 
+.repository-download-estimate {
+  display: grid;
+  gap: 7px;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: #101516;
+}
+
+.repository-download-estimate > span {
+  color: var(--muted);
+  font-size: 9px;
+  line-height: 1.5;
+}
+
+.repository-download-estimate-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.repository-download-estimate-head span {
+  color: var(--text-soft);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.repository-download-estimate-head strong {
+  color: var(--cyan);
+  font: 13px/1 Consolas, monospace;
+  white-space: nowrap;
+}
+
+.repository-download-estimate.warning .repository-download-estimate-head strong {
+  color: var(--amber);
+}
+
+.repository-download-estimate.danger .repository-download-estimate-head strong {
+  color: var(--red);
+}
+
+.repository-download-estimate-bar {
+  height: 5px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: #252d29;
+}
+
+.repository-download-estimate-bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--cyan);
+}
+
+.repository-download-estimate.warning .repository-download-estimate-bar i {
+  background: var(--amber);
+}
+
+.repository-download-estimate.danger .repository-download-estimate-bar i {
+  background: var(--red);
+}
+
+.repository-download-estimate-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--muted);
+  font-size: 9px;
+  line-height: 1.4;
+}
+
+.repository-download-estimate-meta strong {
+  color: var(--text-soft);
+  font: 10px/1.2 Consolas, monospace;
+  font-weight: 500;
+}
+
+.repository-download-estimate-meta .danger,
+.repository-download-estimate-meta .danger strong {
+  color: var(--red);
+}
+
 .repository-log-output {
   max-height: 60vh;
   margin: 0;
@@ -6968,10 +7054,11 @@ svg {
   flex: 1 1 220px;
   gap: 5px;
   min-width: 0;
-  padding: 8px 10px;
-  border: 1px solid var(--line-soft);
-  border-radius: 6px;
-  background: #101516;
+  padding: 4px 2px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 .repository-storage-inline-head {
@@ -7183,6 +7270,44 @@ svg {
   font: 10px/1.25 Consolas, monospace;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.repository-card-specs strong.spec-ok {
+  color: var(--green);
+}
+
+.repository-card-specs strong.spec-danger {
+  color: var(--red);
+}
+
+.repository-card-specs strong.spec-muted {
+  color: var(--muted);
+}
+
+.repository-card-integrity {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 7px 9px;
+  color: #e0a1a4;
+  border-left: 2px solid var(--red);
+  background: rgba(255, 93, 98, 0.07);
+  font-size: 9px;
+  line-height: 1.4;
+}
+
+.repository-card-integrity svg {
+  flex: 0 0 13px;
+  width: 13px;
+  height: 13px;
+  margin-top: 1px;
+  color: var(--red);
+}
+
+.repository-card-integrity strong {
+  color: #ff9da1;
+  font-weight: 600;
 }
 
 .repository-card-foot {
