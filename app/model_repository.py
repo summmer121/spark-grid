@@ -192,6 +192,11 @@ for root in roots:
             if loaded:
                 config = loaded
                 break
+        nested_configs = []
+        for component in ("transformer", "text_encoder", "vae"):
+            loaded = read_json(os.path.join(current, component, "config.json"))
+            if loaded:
+                nested_configs.append(loaded)
         architecture = config_value(config, ("architectures",))
         if isinstance(architecture, list):
             architecture = architecture[0] if architecture else ""
@@ -207,6 +212,20 @@ for root in roots:
                 "n_positions",
             ),
         )
+        if context_value is None:
+            for nested_config in nested_configs:
+                context_value = config_value(
+                    nested_config,
+                    (
+                        "max_position_embeddings",
+                        "max_sequence_length",
+                        "context_length",
+                        "seq_length",
+                        "n_positions",
+                    ),
+                )
+                if context_value is not None:
+                    break
         try:
             context_length = int(context_value) if context_value is not None else 0
         except (TypeError, ValueError):
@@ -219,7 +238,15 @@ for root in roots:
             or quant_config.get("method")
             or ""
         )
-        dtype = str(config_value(config, ("torch_dtype", "dtype")) or "")
+        dtype_value = config_value(config, ("torch_dtype", "dtype"))
+        if not dtype_value:
+            for nested_config in nested_configs:
+                dtype_value = config_value(
+                    nested_config, ("torch_dtype", "dtype")
+                )
+                if dtype_value:
+                    break
+        dtype = str(dtype_value or "")
         search_text = " ".join(
             [os.path.basename(current).lower(), quant_method.lower(), dtype.lower()]
             + sorted(lower_names)

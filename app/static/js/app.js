@@ -163,6 +163,49 @@
     settings: { eyebrow: "SYSTEM SETTINGS", title: "系统设置" },
   };
 
+  const VIEW_STORAGE_KEY = "spark-grid-view";
+
+  function viewFromLocation() {
+    try {
+      const raw = decodeURIComponent(
+        String(window.location.hash || "").replace(/^#\/?/, ""),
+      )
+        .trim()
+        .toLowerCase();
+      return viewMeta[raw] ? raw : "";
+    } catch (_error) {
+      return "";
+    }
+  }
+
+  function storedView() {
+    try {
+      const raw = String(localStorage.getItem(VIEW_STORAGE_KEY) || "")
+        .trim()
+        .toLowerCase();
+      return viewMeta[raw] ? raw : "";
+    } catch (_error) {
+      return "";
+    }
+  }
+
+  function updateViewLocation(view, replace = false) {
+    const hash = view === "overview" ? "" : `#${view}`;
+    const nextUrl = `${window.location.pathname}${window.location.search}${hash}`;
+    if (window.location.hash !== hash) {
+      if (replace) {
+        window.history.replaceState({ view }, "", nextUrl);
+      } else {
+        window.history.pushState({ view }, "", nextUrl);
+      }
+    }
+    try {
+      localStorage.setItem(VIEW_STORAGE_KEY, view);
+    } catch (_error) {
+      // View persistence is best-effort.
+    }
+  }
+
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 
@@ -637,11 +680,12 @@
     $("#userInitial").textContent = (state.user?.username || "A").slice(0, 1).toUpperCase();
     updateVersionChrome();
     refreshIcons();
-    navigate(state.view || "overview", false);
+    navigate(state.view || "overview", false, { replace: true });
   }
 
   async function boot() {
     bindEvents();
+    state.view = viewFromLocation() || storedView() || "overview";
     try {
       state.aigc.endpoint =
         localStorage.getItem("spark-grid-aigc-endpoint") || "";
@@ -688,6 +732,9 @@
         state.csrf = session.csrf_token;
         showApp();
         await Promise.all([loadSettings(true), loadDashboard()]);
+        if (state.view !== "overview") {
+          navigate(state.view, true, { replace: true });
+        }
         startPolling();
       } catch (error) {
         if (error.status === 401) showAuth("login");
@@ -826,8 +873,17 @@
 
   const MODEL_VIEWS = new Set(["model", "chat", "aigc", "repo", "keymgr"]);
 
-  function navigate(view, loadData = true) {
+  function navigate(view, loadData = true, options = {}) {
     if (!viewMeta[view]) view = "overview";
+    if (!options.fromHistory) {
+      updateViewLocation(view, Boolean(options.replace));
+    } else {
+      try {
+        localStorage.setItem(VIEW_STORAGE_KEY, view);
+      } catch (_error) {
+        // View persistence is best-effort.
+      }
+    }
     state.view = view;
     const inModel = MODEL_VIEWS.has(view);
     const clusterNav = $(".cluster-nav");
@@ -7699,6 +7755,16 @@
   }
 
   function bindEvents() {
+    const handleViewHistory = () => {
+      if (!state.user) return;
+      const view = viewFromLocation() || "overview";
+      if (view !== state.view) {
+        navigate(view, true, { fromHistory: true });
+      }
+    };
+    window.addEventListener("popstate", handleViewHistory);
+    window.addEventListener("hashchange", handleViewHistory);
+
     document.addEventListener("click", async (event) => {
       const scrollItem = event.target.closest("[data-scroll]");
       if (scrollItem && scrollItem.closest("#modelNav")) {
