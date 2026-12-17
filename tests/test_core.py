@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -38,6 +39,7 @@ from app.model_monitor import (
 )
 from app.model_repository import (
     REMOTE_DOWNLOAD_SCRIPT,
+    REMOTE_SCAN_SCRIPT,
     REMOTE_STATE_SCRIPT,
     ModelRepository,
     RepositoryError,
@@ -505,6 +507,27 @@ class ModelRepositoryTests(unittest.TestCase):
         with self.assertRaises(RepositoryError):
             _safe_path("/etc/demo", ["/models"])
 
+    def test_scan_script_reports_available_and_missing_storage(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "models"
+            root.mkdir()
+            missing = Path(directory) / "missing"
+            payload = base64.b64encode(
+                json.dumps({"roots": [str(root), str(missing)]}).encode()
+            ).decode()
+            completed = subprocess.run(
+                [sys.executable, "-c", REMOTE_SCAN_SCRIPT, payload],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            result = json.loads(completed.stdout.strip().splitlines()[-1])
+            storage = {item["root"]: item for item in result["storage"]}
+            self.assertTrue(storage[str(root)]["exists"])
+            self.assertGreater(storage[str(root)]["total"], 0)
+            self.assertFalse(storage[str(missing)]["exists"])
+            self.assertEqual(storage[str(missing)]["total"], 0)
+
     def test_official_cli_commands(self) -> None:
         repo = ModelRepository.__new__(ModelRepository)
         repo.settings = lambda: {
@@ -849,6 +872,10 @@ class DeploymentConfigTests(unittest.TestCase):
         self.assertIn('action === "model-select-peak"', frontend)
         self.assertIn("modelKpiTrendDefinitions", frontend)
         self.assertIn("modelKpiHistorySelectionHtml", frontend)
+        self.assertIn("repositoryStorageBandHtml", frontend)
+        self.assertIn("repositoryStorageCardHtml", frontend)
+        self.assertIn("localScan.storage", frontend)
+        self.assertIn("repository-storage-card", frontend)
         self.assertIn("drawHistoryPeakMarker", frontend)
         self.assertIn("resolvedOptions().timeZone", frontend)
         self.assertNotIn('ui_timezone", "Asia/Shanghai"', frontend)
@@ -1417,7 +1444,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.6.12")
+        self.assertEqual(info["version"], "0.6.13")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)
@@ -2015,7 +2042,15 @@ class HttpIntegrationTests(unittest.TestCase):
             "user": "spark",
             "roots": ["/models"],
             "models": [{"name": "cached-model", "path": "/models/cached-model"}],
-            "storage": [],
+            "storage": [
+                {
+                    "root": "/models",
+                    "total": 1000,
+                    "used": 250,
+                    "free": 750,
+                    "exists": True,
+                }
+            ],
             "generated_at": 1765756800,
         }
         self.application.db.update_settings(
@@ -2038,6 +2073,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload["local_scan"]["generated_at"], 1765756800)
         self.assertEqual(payload["local_scan"]["models"][0]["name"], "cached-model")
+        self.assertEqual(payload["local_scan"]["storage"][0]["root"], "/models")
 
 
 class ModelAIGCValidationTests(unittest.TestCase):

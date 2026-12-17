@@ -97,6 +97,8 @@
       selected: null,
       localModels: null,
       localModelsUpdatedAt: 0,
+      storage: [],
+      storageHost: "",
       searchSource: "huggingface",
       query: "",
       filterQuery: "",
@@ -1017,6 +1019,7 @@
           <li><strong>下载源</strong>：可填写兼容 HuggingFace 或 ModelScope 的镜像地址。</li>
           <li><strong>目标位置</strong>：可指定已纳管节点 IP、SSH 端口、SSH 用户和保存路径；留空使用 HEAD 节点。</li>
           <li><strong>安全</strong>：保存路径必须位于允许的模型根目录内；本版本不保存私有 Token，也不自动部署模型。</li>
+          <li><strong>存储使用</strong>：按已设置的扫描根目录展示磁盘使用占比、已用 / 可用 / 总量，并标明扫描节点与最近扫描时间。</li>
           <li><strong>进度</strong>：速度根据目标目录新增字节计算，页面关闭后后台任务仍会继续执行。</li>
         </ul>`,
     },
@@ -6015,6 +6018,116 @@
     `;
   }
 
+  function repositoryStorageEntries(repo) {
+    const seen = new Set();
+    const entries = [];
+    for (const item of Array.isArray(repo.storage) ? repo.storage : []) {
+      if (!item || !item.root) continue;
+      const root = String(item.root);
+      if (seen.has(root)) continue;
+      seen.add(root);
+      entries.push({ ...item, root });
+    }
+    const scanned = Number(repo.localModelsUpdatedAt || 0) > 0;
+    const scanRoots = Array.isArray(repo.settings?.scan_roots)
+      ? repo.settings.scan_roots
+      : [];
+    for (const value of scanRoots) {
+      const root = String(value || "").trim();
+      if (!root || seen.has(root)) continue;
+      if (scanned) {
+        seen.add(root);
+        entries.push({
+          root,
+          total: 0,
+          used: 0,
+          free: 0,
+          exists: null,
+          pending: true,
+        });
+      }
+    }
+    return entries;
+  }
+
+  function repositoryStorageCardHtml(item, host) {
+    const total = Math.max(0, Number(item.total) || 0);
+    const used = Math.max(0, Number(item.used) || 0);
+    const free = Math.max(0, Number(item.free) || 0);
+    const hasUsage = total > 0;
+    const percent = hasUsage ? Math.min(100, Math.max(0, (used / total) * 100)) : 0;
+    const unavailable = item.exists === false;
+    const pending = Boolean(item.pending) || (item.exists == null && !hasUsage);
+    const tone = unavailable || pending
+      ? "unavailable"
+      : percent >= 90
+        ? "critical"
+        : percent >= 75
+          ? "warning"
+          : "ok";
+    const status = unavailable
+      ? "路径不可用"
+      : pending
+        ? "待扫描"
+        : percent >= 90
+          ? "空间紧张"
+          : percent >= 75
+            ? "空间偏高"
+            : "空间充足";
+    const percentLabel = hasUsage ? `${percent.toFixed(1)}%` : "—";
+    return `
+      <article class="repository-storage-card ${tone}">
+        <div class="repository-storage-card-head">
+          <div>
+            <strong title="${escapeHtml(item.root)}">${escapeHtml(item.root)}</strong>
+            <span>${escapeHtml(host)} · ${status}</span>
+          </div>
+          <b>${percentLabel}</b>
+        </div>
+        <div class="repository-storage-bar" role="img" aria-label="${escapeHtml(item.root)} 存储使用率 ${percentLabel}">
+          <i style="width:${hasUsage ? Math.max(percent, percent > 0 ? 1 : 0) : 0}%"></i>
+        </div>
+        <div class="repository-storage-meta">
+          <span>已用 <strong>${hasUsage ? formatBytes(used) : "—"}</strong></span>
+          <span>可用 <strong>${hasUsage ? formatBytes(free) : "—"}</strong></span>
+          <span>总量 <strong>${hasUsage ? formatBytes(total) : "—"}</strong></span>
+        </div>
+      </article>
+    `;
+  }
+
+  function repositoryStorageBandHtml(repo) {
+    const entries = repositoryStorageEntries(repo);
+    const host =
+      repo.storageHost || repo.scanHost || repo.settings?.default_host || "HEAD";
+    const models = Array.isArray(repo.localModels) ? repo.localModels : [];
+    const modelBytes = models.reduce(
+      (total, model) => total + (Number(model?.size) || 0),
+      0,
+    );
+    const scannedAt = Number(repo.localModelsUpdatedAt || 0);
+    const scannedLabel = scannedAt ? formatDateTime(scannedAt) : "尚未扫描";
+    return `
+      <section class="repository-storage-band" aria-label="存储使用">
+        <div class="repository-storage-head">
+          <div class="repository-storage-title">
+            ${icon("hard-drive")}
+            <h3>存储使用 <small>STORAGE USAGE</small></h3>
+            <span>按扫描根目录</span>
+          </div>
+          <div class="repository-storage-summary">
+            <span>${icon("server")}${escapeHtml(host)}</span>
+            <span>${icon("package")}本地模型 ${formatNumber(models.length, 0)} 个 · ${formatBytes(modelBytes)}</span>
+            <span>${icon("clock")}最近扫描 ${escapeHtml(scannedLabel)}</span>
+          </div>
+        </div>
+        ${entries.length
+          ? `<div class="repository-storage-grid">${entries.map((item) => repositoryStorageCardHtml(item, host)).join("")}</div>`
+          : `<div class="repository-storage-empty">${icon("hard-drive")}<span>扫描现有模型后显示已设置路径的存储使用占比</span></div>`}
+      </section>
+    `;
+  }
+
   function renderRepository() {
     const repo = state.repository;
     if (!repo.settings) {
@@ -6071,6 +6184,7 @@
           <button class="icon-button subtle" data-action="repository-refresh" title="刷新">${icon("refresh-cw")}</button>
         </div>
       </section>
+      ${repositoryStorageBandHtml(repo)}
       <section class="repository-card-grid">${cardsHtml}</section>
     `;
     refreshIcons($("#content"));
@@ -6149,6 +6263,8 @@
       repo.scanPort = Number(repo.settings.default_port || repo.scanPort || 22);
       repo.localModels = Array.isArray(localScan.models) ? localScan.models : [];
       repo.localModelsUpdatedAt = Number(localScan.generated_at || 0);
+      repo.storage = Array.isArray(localScan.storage) ? localScan.storage : [];
+      repo.storageHost = String(localScan.host || repo.scanHost || "HEAD");
       if (localScan.host && !repo.scanHost) repo.scanHost = localScan.host;
       repo.tasks = tasks.tasks || [];
     } catch (error) {
@@ -6305,6 +6421,7 @@
       state.repository.localModels = result.models || [];
       state.repository.storage = result.storage || [];
       state.repository.localModelsUpdatedAt = Math.floor(Date.now() / 1000);
+      state.repository.storageHost = state.repository.scanHost || "HEAD";
       await persistRepositoryDefaults({
         default_host: state.repository.scanHost,
         default_port: state.repository.scanPort,
@@ -8004,6 +8121,8 @@
     state.repository.tasks = [];
     state.repository.results = [];
     state.repository.localModels = null;
+    state.repository.storage = [];
+    state.repository.storageHost = "";
     state.modelLogs = [];
     state.modelLogsUpdatedAt = 0;
     state.aigc.apiKey = "";

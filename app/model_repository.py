@@ -68,7 +68,16 @@ markers = (
     "tokenizer_config.json",
 )
 for root in roots:
-    if not root or not os.path.isdir(root):
+    if not root:
+        continue
+    if not os.path.isdir(root):
+        result["storage"].append({
+            "root": root,
+            "total": 0,
+            "used": 0,
+            "free": 0,
+            "exists": False,
+        })
         continue
     try:
         usage = shutil.disk_usage(root)
@@ -77,9 +86,18 @@ for root in roots:
             "total": usage.total,
             "used": usage.used,
             "free": usage.free,
+            "exists": True,
         })
-    except OSError:
-        pass
+    except OSError as exc:
+        result["storage"].append({
+            "root": root,
+            "total": 0,
+            "used": 0,
+            "free": 0,
+            "exists": False,
+            "error": str(exc),
+        })
+        continue
     for current, dirs, files in os.walk(root):
         rel = os.path.relpath(current, root)
         if rel == ".":
