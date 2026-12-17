@@ -155,6 +155,49 @@ for root in roots:
 print(json.dumps(result, ensure_ascii=False))
 """
 
+REMOTE_STORAGE_SCRIPT = r"""
+import base64
+import json
+import os
+import shutil
+import sys
+
+payload = json.loads(base64.b64decode(sys.argv[1]))
+roots = payload.get("roots", [])
+result = {"roots": roots, "storage": []}
+for root in roots:
+    if not root:
+        continue
+    if not os.path.isdir(root):
+        result["storage"].append({
+            "root": root,
+            "total": 0,
+            "used": 0,
+            "free": 0,
+            "exists": False,
+        })
+        continue
+    try:
+        usage = shutil.disk_usage(root)
+        result["storage"].append({
+            "root": root,
+            "total": usage.total,
+            "used": usage.used,
+            "free": usage.free,
+            "exists": True,
+        })
+    except OSError as exc:
+        result["storage"].append({
+            "root": root,
+            "total": 0,
+            "used": 0,
+            "free": 0,
+            "exists": False,
+            "error": str(exc),
+        })
+print(json.dumps(result, ensure_ascii=False))
+"""
+
 REMOTE_DETAIL_SCRIPT = r"""
 import base64
 import json
@@ -855,6 +898,9 @@ rm -f {shlex.quote(remote_bundle)}
             model["host"] = selected_host
             note = notes.get(f"{selected_host}:{model.get('path', '')}") or {}
             model["note"] = str(note.get("note") or "")
+        generated_at = int(time.time())
+        result["host"] = selected_host
+        result["generated_at"] = generated_at
         cache = {
             "host": selected_host,
             "port": selected_port,
@@ -862,10 +908,49 @@ rm -f {shlex.quote(remote_bundle)}
             "roots": roots,
             "models": result.get("models") or [],
             "storage": result.get("storage") or [],
-            "generated_at": int(time.time()),
+            "generated_at": generated_at,
+            "storage_host": selected_host,
+            "storage_generated_at": generated_at,
         }
         self.db.update_settings({"model_repository_local_cache": cache})
         return result
+
+    def storage(
+        self,
+        host: str = "",
+        port: int = 22,
+        user: str = "",
+    ) -> dict[str, Any]:
+        settings = self.settings()
+        roots = [_safe_path(root, settings["allowed_roots"]) for root in settings["scan_roots"]]
+        selected_host = host or settings.get("default_host") or self.control._head()["host"]
+        selected_port = port or int(settings.get("default_port") or 22)
+        selected_user = user or str(settings.get("default_user") or "")
+        node = self._node(selected_host, selected_port, selected_user)
+        payload = base64.b64encode(json.dumps({"roots": roots}).encode()).decode()
+        script = base64.b64encode(REMOTE_STORAGE_SCRIPT.encode()).decode()
+        python = shlex.split(str(self.config.current().ssh_remote_python or "python3"))
+        command = f"echo {shlex.quote(script)} | base64 -d | {shlex.join(python)} - {shlex.quote(payload)}"
+        output = self._run(node, ["bash", "-lc", command], timeout=30)
+        try:
+            result = json.loads(output.strip().splitlines()[-1])
+        except (ValueError, IndexError) as exc:
+            raise RepositoryError("节点容量查询返回格式无效") from exc
+        if not isinstance(result, dict):
+            raise RepositoryError("节点容量查询返回格式无效")
+        generated_at = int(time.time())
+        storage = result.get("storage") or []
+        cache = self.cached_scan()
+        cache["storage"] = storage
+        cache["storage_host"] = selected_host
+        cache["storage_generated_at"] = generated_at
+        self.db.update_settings({"model_repository_local_cache": cache})
+        return {
+            "host": selected_host,
+            "roots": roots,
+            "storage": storage,
+            "generated_at": generated_at,
+        }
 
     def _download_command(self, source: str, repo_id: str, target: str, revision: str) -> list[str]:
         settings = self.settings()
@@ -1171,8 +1256,14 @@ echo $!
                 "models": [],
                 "storage": [],
                 "generated_at": 0,
+                "storage_host": "",
+                "storage_generated_at": 0,
             }
-        return value
+        result = dict(value)
+        result.setdefault("storage", [])
+        result.setdefault("storage_host", result.get("host") or "")
+        result.setdefault("storage_generated_at", result.get("generated_at") or 0)
+        return result
 
     def save_note(self, host: str, path: str, note: str) -> dict[str, Any]:
         seeded = self.settings()

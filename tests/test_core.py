@@ -40,6 +40,7 @@ from app.model_monitor import (
 from app.model_repository import (
     REMOTE_DOWNLOAD_SCRIPT,
     REMOTE_SCAN_SCRIPT,
+    REMOTE_STORAGE_SCRIPT,
     REMOTE_STATE_SCRIPT,
     ModelRepository,
     RepositoryError,
@@ -527,6 +528,21 @@ class ModelRepositoryTests(unittest.TestCase):
             self.assertGreater(storage[str(root)]["total"], 0)
             self.assertFalse(storage[str(missing)]["exists"])
             self.assertEqual(storage[str(missing)]["total"], 0)
+            storage_completed = subprocess.run(
+                [sys.executable, "-c", REMOTE_STORAGE_SCRIPT, payload],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            storage_result = json.loads(
+                storage_completed.stdout.strip().splitlines()[-1]
+            )
+            live_storage = {
+                item["root"]: item for item in storage_result["storage"]
+            }
+            self.assertTrue(live_storage[str(root)]["exists"])
+            self.assertGreater(live_storage[str(root)]["total"], 0)
+            self.assertFalse(live_storage[str(missing)]["exists"])
 
     def test_official_cli_commands(self) -> None:
         repo = ModelRepository.__new__(ModelRepository)
@@ -872,10 +888,11 @@ class DeploymentConfigTests(unittest.TestCase):
         self.assertIn('action === "model-select-peak"', frontend)
         self.assertIn("modelKpiTrendDefinitions", frontend)
         self.assertIn("modelKpiHistorySelectionHtml", frontend)
-        self.assertIn("repositoryStorageBandHtml", frontend)
-        self.assertIn("repositoryStorageCardHtml", frontend)
+        self.assertIn("repositoryStorageInlineHtml", frontend)
+        self.assertIn("repositoryStorageInlineItemHtml", frontend)
+        self.assertIn("refreshRepositoryStorage", frontend)
         self.assertIn("localScan.storage", frontend)
-        self.assertIn("repository-storage-card", frontend)
+        self.assertIn("repository-storage-inline-item", frontend)
         self.assertIn("drawHistoryPeakMarker", frontend)
         self.assertIn("resolvedOptions().timeZone", frontend)
         self.assertNotIn('ui_timezone", "Asia/Shanghai"', frontend)
@@ -1444,7 +1461,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.login()
         status, info = self.request("/api/update")
         self.assertEqual(status, 200)
-        self.assertEqual(info["version"], "0.6.13")
+        self.assertEqual(info["version"], "0.6.14")
         self.assertEqual(info["branch"], "main")
         self.assertIn("repo_url", info)
         self.assertIn("task", info)
@@ -2074,6 +2091,32 @@ class HttpIntegrationTests(unittest.TestCase):
         self.assertEqual(payload["local_scan"]["generated_at"], 1765756800)
         self.assertEqual(payload["local_scan"]["models"][0]["name"], "cached-model")
         self.assertEqual(payload["local_scan"]["storage"][0]["root"], "/models")
+
+        with patch.object(
+            self.application.model_repository,
+            "storage",
+            return_value={
+                "host": "192.0.2.14",
+                "roots": ["/models"],
+                "storage": [
+                    {
+                        "root": "/models",
+                        "total": 2000,
+                        "used": 500,
+                        "free": 1500,
+                        "exists": True,
+                    }
+                ],
+                "generated_at": 1765756900,
+            },
+        ) as storage:
+            status, live = self.request(
+                "/api/model/repository/storage?host=192.0.2.14&port=22&user=spark"
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(live["host"], "192.0.2.14")
+            self.assertEqual(live["storage"][0]["used"], 500)
+            storage.assert_called_once_with("192.0.2.14", 22, "spark")
 
 
 class ModelAIGCValidationTests(unittest.TestCase):

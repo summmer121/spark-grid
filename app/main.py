@@ -610,6 +610,22 @@ class SparkGridHandler(BaseHTTPRequestHandler):
                             ],
                         }
                     )
+                elif parsed.path == "/api/model/repository/storage":
+                    query = urllib.parse.parse_qs(parsed.query)
+                    host = str((query.get("host") or [""])[0]).strip()
+                    port = _safe_int(
+                        (query.get("port") or ["22"])[0],
+                        22,
+                        1,
+                        65535,
+                    )
+                    user = str((query.get("user") or [""])[0]).strip()
+                    try:
+                        self._json(
+                            self.app.model_repository.storage(host, port, user)
+                        )
+                    except (RepositoryError, ValueError, ModelControlError) as exc:
+                        self._error(502, str(exc))
                 elif parsed.path == "/api/model/repository/tasks":
                     query = urllib.parse.parse_qs(parsed.query)
                     limit = _safe_int(
